@@ -59,111 +59,18 @@ class PlaylistService: ObservableObject {
         self.databaseQueue = databaseQueue
         self.collectionService = collectionService
         print("PlaylistService database set with queue: \(databaseQueue)")
-        
-        // Run database migration for folder support - ensure it's properly queued
-        Task {
-            do {
-                // Wait a bit to ensure the database queue is fully established
-                try await Task.sleep(nanoseconds: 100_000_000) // 0.1 seconds
-                print("🔧 Starting database migration for folder support...")
-                try await migrateDatabaseForFolders()
-                print("✅ Database migration completed successfully")
-            } catch {
-                print("⚠️ Failed to migrate database for folder support: \(error)")
-                await MainActor.run {
-                    self.errorMessage = "Failed to migrate database for folder support: \(error.localizedDescription)"
-                }
-            }
-        }
     }
-    
+
     func closeCollection() {
         database = nil
         activeCollectionDefinition = nil
         databaseQueue = nil
         collectionService = nil
         
-        DispatchQueue.main.async {
-            self.playlists = []
-            self.folders = []
-            self.folderExpandedStates = [:]
-        }
-    }
-    
-    // MARK: - Database Migration
-    func migrateDatabaseForFolders() async throws {
-        guard let _ = database else {
-            throw PlaylistError.noActiveCollection
-        }
-        
-        return try await withDatabaseQueue {
-            guard let db = self.database else {
-                throw PlaylistError.noActiveCollection
-            }
-            // Create playlist_folders table if it doesn't exist
-            let createFoldersTableSQL = """
-            CREATE TABLE IF NOT EXISTS \(self.tablePlaylistFolders) (
-                \(self.columnPlaylistFoldersId) TEXT PRIMARY KEY,
-                \(self.columnPlaylistFoldersName) TEXT NOT NULL,
-                \(self.columnPlaylistFoldersParentId) TEXT,
-                \(self.columnPlaylistFoldersDateCreated) TEXT NOT NULL,
-                \(self.columnPlaylistFoldersDateModified) TEXT NOT NULL,
-                FOREIGN KEY (\(self.columnPlaylistFoldersParentId)) REFERENCES \(self.tablePlaylistFolders)(\(self.columnPlaylistFoldersId)) ON DELETE CASCADE
-            )
-            """
-            
-            if sqlite3_exec(db, createFoldersTableSQL, nil, nil, nil) != SQLITE_OK {
-                let errorMessage = String(cString: sqlite3_errmsg(db))
-                throw PlaylistError.queryFailed(message: "Failed to create playlist_folders table: \(errorMessage)")
-            }
-            
-            // Check if folder_id column exists in playlists table
-            let checkColumnSQL = "PRAGMA table_info(\(self.tablePlaylists))"
-            var statement: OpaquePointer?
-            
-            if sqlite3_prepare_v2(db, checkColumnSQL, -1, &statement, nil) == SQLITE_OK {
-                defer { sqlite3_finalize(statement) }
-                
-                var hasFolderIdColumn = false
-                while sqlite3_step(statement) == SQLITE_ROW {
-                    let columnName = String(cString: sqlite3_column_text(statement, 1))
-                    if columnName == self.columnPlaylistsFolderId {
-                        hasFolderIdColumn = true
-                        break
-                    }
-                }
-                
-                if !hasFolderIdColumn {
-                    print("🔧 Adding folder_id column to playlists table...")
-                    let addColumnSQL = "ALTER TABLE \(self.tablePlaylists) ADD COLUMN \(self.columnPlaylistsFolderId) TEXT"
-                    
-                    if sqlite3_exec(db, addColumnSQL, nil, nil, nil) != SQLITE_OK {
-                        let errorMessage = String(cString: sqlite3_errmsg(db))
-                        throw PlaylistError.queryFailed(message: "Failed to add folder_id column: \(errorMessage)")
-                    }
-                    
-                    // Add foreign key constraint (note: SQLite doesn't support adding FK constraints to existing tables,
-                    // but we can add the column and the constraint will be enforced for new data)
-                    print("✅ Successfully added folder_id column to playlists table")
-                }
-            }
-            
-            // Create indexes for performance optimization
-            let createIndexes = [
-                "CREATE INDEX IF NOT EXISTS idx_playlists_folder_id ON \(self.tablePlaylists)(\(self.columnPlaylistsFolderId))",
-                "CREATE INDEX IF NOT EXISTS idx_playlist_folders_parent_id ON \(self.tablePlaylistFolders)(\(self.columnPlaylistFoldersParentId))",
-                "CREATE INDEX IF NOT EXISTS idx_playlist_folders_name ON \(self.tablePlaylistFolders)(\(self.columnPlaylistFoldersName))"
-            ]
-            
-            for indexSQL in createIndexes {
-                if sqlite3_exec(db, indexSQL, nil, nil, nil) != SQLITE_OK {
-                    let errorMessage = String(cString: sqlite3_errmsg(db))
-                    print("⚠️ Failed to create index: \(errorMessage)")
-                    // Don't throw error as indexes are for performance optimization
-                }
-            }
-            
-            print("✅ Database migration for folder support completed successfully")
+        DispatchQueue.main.async { [weak self] in
+            self?.playlists = []
+            self?.folders = []
+            self?.folderExpandedStates = [:]
         }
     }
     
@@ -205,6 +112,14 @@ class PlaylistService: ObservableObject {
     }
     
     // MARK: - Playlist Operations
+    private func nextRow(_ statement: OpaquePointer?, db: OpaquePointer) throws -> Bool {
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw PlaylistError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
     func loadPlaylists() async throws {
         guard let _ = activeCollectionDefinition else {
             throw PlaylistError.noActiveCollection
@@ -236,7 +151,7 @@ class PlaylistService: ObservableObject {
             var loadedPlaylists: [Playlist] = []
             let tracksByPlaylist = try self.loadAllPlaylistTrackIdsSync(db: db)
 
-            while sqlite3_step(statement) == SQLITE_ROW {
+            while try self.nextRow(statement, db: db) {
                 let playlistId = String(cString: sqlite3_column_text(statement, 0))
                 let playlistName = String(cString: sqlite3_column_text(statement, 1))
                 
@@ -272,7 +187,7 @@ class PlaylistService: ObservableObject {
         let query = """
             SELECT \(columnPlaylistTracksPlaylistId), \(columnPlaylistTracksTrackId)
             FROM \(tablePlaylistTracks)
-            ORDER BY \(columnPlaylistTracksPlaylistId), \(columnPlaylistTracksSortOrder) ASC
+            ORDER BY \(columnPlaylistTracksPlaylistId), \(columnPlaylistTracksSortOrder) ASC, rowid ASC
         """
         var statement: OpaquePointer?
         let result = sqlite3_prepare_v2(db, query, -1, &statement, nil)
@@ -284,7 +199,7 @@ class PlaylistService: ObservableObject {
         }
 
         var tracksByPlaylist: [String: [Int]] = [:]
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try self.nextRow(statement, db: db) {
             let playlistId = String(cString: sqlite3_column_text(statement, 0))
             let trackId = Int(sqlite3_column_int64(statement, 1))
             tracksByPlaylist[playlistId, default: []].append(trackId)
@@ -298,7 +213,7 @@ class PlaylistService: ObservableObject {
             SELECT \(columnPlaylistTracksTrackId)
             FROM \(tablePlaylistTracks)
             WHERE \(columnPlaylistTracksPlaylistId) = ?
-            ORDER BY \(columnPlaylistTracksSortOrder) ASC
+            ORDER BY \(columnPlaylistTracksSortOrder) ASC, rowid ASC
         """
         var statement: OpaquePointer?
         let result = sqlite3_prepare_v2(db, query, -1, &statement, nil)
@@ -312,7 +227,7 @@ class PlaylistService: ObservableObject {
         sqlite3_bind_text(statement, 1, playlistId, -1, SQLITE_TRANSIENT)
 
         var ids: [Int] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try self.nextRow(statement, db: db) {
             ids.append(Int(sqlite3_column_int64(statement, 0)))
         }
         return ids
@@ -474,17 +389,18 @@ class PlaylistService: ObservableObject {
             var newCount = 0
             var duplicateCount = 0
 
-            let countQuery = "SELECT COUNT(*) FROM \(self.tablePlaylistTracks) WHERE \(self.columnPlaylistTracksPlaylistId) = ?"
-            var countStatement: OpaquePointer?
-            let countPrepare = sqlite3_prepare_v2(db, countQuery, -1, &countStatement, nil)
-            defer { sqlite3_finalize(countStatement) }
-            var sortOrder = 0
-            if countPrepare == SQLITE_OK {
-                sqlite3_bind_text(countStatement, 1, playlistId, -1, self.SQLITE_TRANSIENT)
-                if sqlite3_step(countStatement) == SQLITE_ROW {
-                    sortOrder = Int(sqlite3_column_int(countStatement, 0))
-                }
+            // Legacy sort positions can be sparse or tied. Append after the
+            // greatest position, including after a deletion.
+            let orderQuery = "SELECT COALESCE(MAX(sort_order), -1) FROM playlist_tracks WHERE playlist_id = ?"
+            var orderStatement: OpaquePointer?
+            defer { sqlite3_finalize(orderStatement) }
+            guard sqlite3_prepare_v2(db, orderQuery, -1, &orderStatement, nil) == SQLITE_OK,
+                  sqlite3_bind_text(orderStatement, 1, playlistId, -1, self.SQLITE_TRANSIENT) == SQLITE_OK,
+                  sqlite3_step(orderStatement) == SQLITE_ROW else {
+                throw PlaylistError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
             }
+            var sortOrder = sqlite3_column_int64(orderStatement, 0)
+            sqlite3_reset(orderStatement)
 
             let existsQuery = """
                 SELECT 1 FROM \(self.tablePlaylistTracks)
@@ -548,13 +464,13 @@ class PlaylistService: ObservableObject {
                 sqlite3_clear_bindings(insertStatement)
                 sqlite3_bind_text(insertStatement, 1, playlistId, -1, self.SQLITE_TRANSIENT)
                 sqlite3_bind_int64(insertStatement, 2, Int64(trackId))
-                sqlite3_bind_int(insertStatement, 3, Int32(sortOrder))
+                if sortOrder < Int64.max { sortOrder += 1 }
+                sqlite3_bind_int64(insertStatement, 3, sortOrder)
                 let stepResult = sqlite3_step(insertStatement)
                 if stepResult != SQLITE_DONE {
                     let errorMessage = String(cString: sqlite3_errmsg(db))
                     throw PlaylistError.queryFailed(message: errorMessage)
                 }
-                sortOrder += 1
                 newCount += 1
                 addedIds.append(trackId)
             }
@@ -710,6 +626,7 @@ class PlaylistService: ObservableObject {
                 SELECT ?, \(self.columnPlaylistTracksTrackId), \(self.columnPlaylistTracksSortOrder)
                 FROM \(self.tablePlaylistTracks)
                 WHERE \(self.columnPlaylistTracksPlaylistId) = ?
+                ORDER BY \(self.columnPlaylistTracksSortOrder), rowid
             """
             var copyStatement: OpaquePointer?
             let copyResult = sqlite3_prepare_v2(db, copyQuery, -1, &copyStatement, nil)
@@ -1465,7 +1382,7 @@ class PlaylistService: ObservableObject {
             FROM \(self.tablePlaylistTracks) pt
             JOIN \(self.tablePlaylists) p ON pt.\(self.columnPlaylistTracksPlaylistId) = p.\(self.columnPlaylistsId)
             JOIN folder_hierarchy fh ON p.\(self.columnPlaylistsFolderId) = fh.folder_id
-            ORDER BY pt.\(self.columnPlaylistTracksSortOrder)
+            ORDER BY pt.\(self.columnPlaylistTracksSortOrder), pt.rowid
         """
 
         print("🔍 About to prepare statement for folder: \(folderId)")

@@ -81,6 +81,17 @@ struct ContentView: View {
                 waveformServiceHolder: waveformServiceHolder
             )
         }
+        .safeAreaInset(edge: .top) {
+            if let notice = collectionService.upgradeNotice {
+                HStack(alignment: .top) {
+                    Image(systemName: "info.circle")
+                    Text(notice).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Dismiss") { collectionService.upgradeNotice = nil }
+                }
+                .padding()
+                .background(.regularMaterial)
+            }
+        }
         .environmentObject(waveformServiceHolder)
         .frame(minWidth: 800, minHeight: 600)
         .fileImporter(
@@ -216,6 +227,22 @@ struct ContentView: View {
         }
     }
     
+    private func openCollection(_ definition: CollectionDefinition) async throws {
+        // Detach readers of the old handle even if the new collection cannot
+        // be upgraded. Only hand out the replacement after a successful commit.
+        playlistService.closeCollection()
+        trackGroupService.setDatabase(nil, databaseQueue: nil)
+        selectedItemBinding.wrappedValue = nil
+        try await collectionService.openCollection(definition)
+        playlistService.setDatabase(
+            collectionService.getDatabase(),
+            collectionDefinition: definition,
+            databaseQueue: collectionService.databaseQueue,
+            collectionService: collectionService
+        )
+        trackGroupService.setDatabase(collectionService.getDatabase(), databaseQueue: collectionService.databaseQueue)
+    }
+
     private func restoreCollectionFromBackupFile(_ backupURL: URL) async {
         guard let definition = collectionService.getActiveCollection() else {
             await MainActor.run {
@@ -226,14 +253,7 @@ struct ContentView: View {
         }
         do {
             try await collectionService.restoreFromBackup(backupFileURL: backupURL)
-            try await collectionService.openCollection(definition)
-            playlistService.setDatabase(
-                collectionService.getDatabase(),
-                collectionDefinition: definition,
-                databaseQueue: collectionService.databaseQueue,
-                collectionService: collectionService
-            )
-            trackGroupService.setDatabase(collectionService.getDatabase(), databaseQueue: collectionService.databaseQueue)
+            try await openCollection(definition)
             try await collectionService.loadAllTracks()
             await MainActor.run {
                 waveformServiceHolder.waveformStore.invalidateAll()
@@ -414,13 +434,8 @@ struct ContentView: View {
             )
             
             print("[OpenFolder] Opening collection with DB path: \(definition.dbPath)")
-            try await collectionService.openCollection(definition)
-            print("[OpenFolder] Collection opened")
-            
-            // Set up playlist and track-group services with the same database, collection, and queue
-            playlistService.setDatabase(collectionService.getDatabase(), collectionDefinition: definition, databaseQueue: collectionService.databaseQueue, collectionService: collectionService)
-            trackGroupService.setDatabase(collectionService.getDatabase(), databaseQueue: collectionService.databaseQueue)
-            
+            try await openCollection(definition)
+
             // If we just created a DB, import all audio files under the selected folder
             if dbAtRoot == nil {
                 print("[OpenFolder] Importing audio files under root: \(url.path)")

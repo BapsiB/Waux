@@ -6,7 +6,7 @@ enum WaveformCodec {
     static let blobVersion = 1
 
     static func encode(_ bins: [Double]) -> Data {
-        var floats = bins.map { Float($0) }
+        let floats = bins.map { Float($0) }
         return floats.withUnsafeBytes { Data($0) }
     }
 

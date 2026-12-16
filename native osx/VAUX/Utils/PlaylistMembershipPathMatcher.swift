@@ -1,120 +1,68 @@
 import Foundation
 
-/// Resolves a stored file path to `music.id` for playlist membership (migration and drag-drop).
+/// A path is safe to migrate only when it identifies one library row.
+/// A filename alone cannot prove that a missing file moved to a different folder.
 struct PlaylistPathLookup {
-    private let byExactPath: [String: Int]
-    private let byNormalizedPath: [String: Int]
-    private let byUniqueFilename: [String: Int]
-    private let collectionRootPath: String?
-    private let databasePath: String?
+    enum Match: Equatable {
+        case found(Int)
+        case ambiguous
+        case missing
+    }
+
+    private let root: String?
+    private var paths: [String: Match] = [:]
+    private var filenames: [String: Match] = [:]
 
     init(idAndPaths: [(id: Int, path: String)], collectionRootPath: String?, databasePath: String?) {
-        self.collectionRootPath = collectionRootPath
-        self.databasePath = databasePath
+        root = collectionRootPath ?? databasePath.map { ($0 as NSString).deletingLastPathComponent }
+        paths.reserveCapacity(idAndPaths.count)
+        for (id, path) in idAndPaths where !path.isEmpty {
+            let key = canonicalPath(path)
+            Self.add(id, for: key, to: &paths)
+            Self.add(id, for: (key as NSString).lastPathComponent, to: &filenames)
+        }
+    }
 
-        var byExact: [String: Int] = [:]
-        byExact.reserveCapacity(idAndPaths.count * 2)
-        var byNormalized: [String: Int] = [:]
-        var filenameFirst: [String: Int] = [:]
-        var ambiguousFilenames = Set<String>()
+    private static func add(_ id: Int, for key: String, to index: inout [String: Match]) {
+        if let match = index[key], match != .found(id) {
+            index[key] = .ambiguous
+        } else {
+            index[key] = .found(id)
+        }
+    }
 
-        for (id, path) in idAndPaths {
-            byExact[path] = id
-            let expanded = PlaylistMembershipPathMatcher.expandRelativePath(
-                path,
-                collectionRootPath: collectionRootPath,
-                databasePath: databasePath
-            )
-            if expanded != path {
-                byExact[expanded] = id
-            }
-            for key in PlaylistMembershipPathMatcher.canonicalKeys(for: path) {
-                byNormalized[key] = id
-            }
-            if expanded != path {
-                for key in PlaylistMembershipPathMatcher.canonicalKeys(for: expanded) {
-                    byNormalized[key] = id
+    func match(_ path: String) -> Match {
+        guard !path.isEmpty else { return .missing }
+        let key = canonicalPath(path)
+        if let match = paths[key] { return match }
+        let filename = (key as NSString).lastPathComponent
+        return filenames[filename] == .ambiguous ? .ambiguous : .missing
+    }
+
+    func resolve(_ path: String) -> Int? {
+        guard case .found(let id) = match(path) else { return nil }
+        return id
+    }
+
+    private func canonicalPath(_ path: String) -> String {
+        // Preserve remote URLs as opaque identifiers. Normalize local paths
+        // lexically, without resolving symlinks or probing an offline volume.
+        if path.contains("://") { return path }
+        let full = path.hasPrefix("/") ? path : root.map { ($0 as NSString).appendingPathComponent(path) } ?? path
+        var parts: [Substring] = []
+        for part in full.split(separator: "/") where part != "." {
+            if part == ".." {
+                if let last = parts.last, last != ".." {
+                    parts.removeLast()
+                    continue
                 }
+                if full.hasPrefix("/") { continue }
             }
-            let name = PlaylistMembershipPathMatcher.fileName(of: path)
-            if let existing = filenameFirst[name], existing != id {
-                ambiguousFilenames.insert(name)
-            } else {
-                filenameFirst[name] = id
-            }
+            parts.append(part)
         }
-        for name in ambiguousFilenames {
-            filenameFirst.removeValue(forKey: name)
+        if full.hasPrefix("/private/tmp/") || full.hasPrefix("/private/var/") || full.hasPrefix("/private/etc/") {
+            parts.removeFirst()
         }
-
-        self.byExactPath = byExact
-        self.byNormalizedPath = byNormalized
-        self.byUniqueFilename = filenameFirst
-    }
-
-    func resolve(_ storedPath: String) -> Int? {
-        if let id = byExactPath[storedPath] { return id }
-        let expanded = PlaylistMembershipPathMatcher.expandRelativePath(
-            storedPath,
-            collectionRootPath: collectionRootPath,
-            databasePath: databasePath
-        )
-        if expanded != storedPath, let id = byExactPath[expanded] { return id }
-        for key in PlaylistMembershipPathMatcher.canonicalKeys(for: storedPath) {
-            if let id = byNormalizedPath[key] { return id }
-        }
-        if expanded != storedPath {
-            for key in PlaylistMembershipPathMatcher.canonicalKeys(for: expanded) {
-                if let id = byNormalizedPath[key] { return id }
-            }
-        }
-        let name = PlaylistMembershipPathMatcher.fileName(of: storedPath)
-        if let id = byUniqueFilename[name] { return id }
-        if expanded != storedPath {
-            let expandedName = PlaylistMembershipPathMatcher.fileName(of: expanded)
-            if let id = byUniqueFilename[expandedName] { return id }
-        }
-        return nil
-    }
-}
-
-enum PlaylistMembershipPathMatcher {
-    static func fileName(of path: String) -> String {
-        if let slash = path.lastIndex(of: "/") {
-            return String(path[path.index(after: slash)...])
-        }
-        return path
-    }
-
-    static func expandRelativePath(_ storedPath: String, collectionRootPath: String?, databasePath: String?) -> String {
-        if storedPath.hasPrefix("/") { return storedPath }
-        if let root = collectionRootPath, !root.isEmpty {
-            return (root as NSString).appendingPathComponent(storedPath)
-        }
-        if let databasePath {
-            let dbDir = URL(fileURLWithPath: databasePath).deletingLastPathComponent().path
-            return (dbDir as NSString).appendingPathComponent(storedPath)
-        }
-        return storedPath
-    }
-
-    static func canonicalKeys(for path: String) -> [String] {
-        var seen = Set<String>()
-        var keys: [String] = []
-        func add(_ value: String) {
-            guard !value.isEmpty, seen.insert(value).inserted else { return }
-            keys.append(value)
-        }
-        add(path)
-        let standardized = (path as NSString).standardizingPath
-        add(standardized)
-        add(path.precomposedStringWithCanonicalMapping)
-        add(standardized.precomposedStringWithCanonicalMapping)
-        if standardized.hasPrefix("/private/") {
-            add(String(standardized.dropFirst("/private".count)))
-        } else if standardized.hasPrefix("/") {
-            add("/private" + standardized)
-        }
-        return keys
+        return (full.hasPrefix("/") ? "/" : "") + parts.joined(separator: "/")
     }
 }
