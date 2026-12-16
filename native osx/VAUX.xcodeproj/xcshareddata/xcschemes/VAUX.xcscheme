@@ -18,7 +18,7 @@
                BlueprintIdentifier = "9CBE85AE2E50BD3C008598EE"
                BuildableName = "VAUX.app"
                BlueprintName = "VAUX"
-               ReferencedContainer = "container:WAUX.xcodeproj">
+               ReferencedContainer = "container:VAUX.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
       </BuildActionEntries>
@@ -38,7 +38,7 @@
                BlueprintIdentifier = "9CBE85BF2E50BD3E008598EE"
                BuildableName = "VAUXTests.xctest"
                BlueprintName = "VAUXTests"
-               ReferencedContainer = "container:WAUX.xcodeproj">
+               ReferencedContainer = "container:VAUX.xcodeproj">
             </BuildableReference>
          </TestableReference>
          <TestableReference
@@ -49,7 +49,7 @@
                BlueprintIdentifier = "9CBE85C92E50BD3E008598EE"
                BuildableName = "VAUXUITests.xctest"
                BlueprintName = "VAUXUITests"
-               ReferencedContainer = "container:WAUX.xcodeproj">
+               ReferencedContainer = "container:VAUX.xcodeproj">
             </BuildableReference>
          </TestableReference>
       </Testables>
@@ -71,7 +71,7 @@
             BlueprintIdentifier = "9CBE85AE2E50BD3C008598EE"
             BuildableName = "VAUX.app"
             BlueprintName = "VAUX"
-            ReferencedContainer = "container:WAUX.xcodeproj">
+            ReferencedContainer = "container:VAUX.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </LaunchAction>
@@ -88,7 +88,7 @@
             BlueprintIdentifier = "9CBE85AE2E50BD3C008598EE"
             BuildableName = "VAUX.app"
             BlueprintName = "VAUX"
-            ReferencedContainer = "container:WAUX.xcodeproj">
+            ReferencedContainer = "container:VAUX.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </ProfileAction>

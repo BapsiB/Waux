@@ -9,7 +9,7 @@ struct FolderHierarchyView: View {
     @ObservedObject var playlistService: PlaylistService
     /// Opens the chosen playlist as the main content (same as selecting it in the sidebar).
     var onNavigateToPlaylist: ((Playlist) -> Void)?
-    @StateObject private var waveformServiceHolder = WaveformServiceHolder()
+    @EnvironmentObject var waveformServiceHolder: WaveformServiceHolder
     @StateObject private var metadataManager: TrackMetadataManager
 
     @State private var sortOrder = [KeyPathComparator(\FolderHierarchyTableRow.titleSort)]
@@ -242,8 +242,8 @@ struct FolderHierarchyView: View {
             Button("Edit Tags…") { showTagEditor = true }
             Button("Edit Metadata…") { showMetadataEditor = true }
             if let onNavigateToPlaylist {
-                let paths = trackList.map(\.path)
-                let playlistsWithSelection = playlistService.playlistsContainingAllTracks(absoluteTrackPaths: paths)
+                let ids = trackList.compactMap(\.id)
+                let playlistsWithSelection = playlistService.playlistsContainingAllTracks(trackIds: ids)
                 Menu("Open in Playlist") {
                     if playlistsWithSelection.isEmpty {
                         Button("No playlists") {}
@@ -301,6 +301,7 @@ struct FolderHierarchyView: View {
                     }
                 }
                 await collectionService.removeTracksFromMemory(trackIds: deletedIds)
+                playlistService.removeDeletedTrackIdsFromPlaylists(deletedIds)
                 await MainActor.run {
                     tracksToDelete = []
                     selectedRowIds.removeAll()
@@ -551,4 +552,5 @@ private final class FolderHierarchySelectionView: NSView {
         searchService: SearchService(),
         playlistService: PlaylistService()
     )
+    .environmentObject(WaveformServiceHolder())
 }

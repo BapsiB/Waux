@@ -19,7 +19,7 @@ struct ContentView: View {
     @State private var errorMessage = ""
     @State private var selectedItem: SelectableItem?
     @State private var playlistTracks: [Track] = []
-    @State private var isLoadingPlaylistTracks = false
+    @State private var isLoadingFolderTracks = false
     @State private var hasAttemptedAutoLoad = false
     @State private var isImportingNewFolder = false
     @State private var initialLoadComplete = false
@@ -27,6 +27,7 @@ struct ContentView: View {
     @State private var showFileChangesSheet = false
     @State private var fileChangesData: FileChangesData? = nil
     @State private var previousTracks: [Track] = []
+    @StateObject private var waveformServiceHolder = WaveformServiceHolder()
     @EnvironmentObject private var menuActionState: MenuActionState
     @EnvironmentObject private var restoreBackupMenuState: RestoreBackupMenuState
     
@@ -39,7 +40,7 @@ struct ContentView: View {
                         // Sidebar
                         PlaylistSidebar(
                             playlistService: playlistService,
-                            selectedItem: $selectedItem
+                            selectedItem: selectedItemBinding
                         )
                         
                         // Main area
@@ -49,15 +50,13 @@ struct ContentView: View {
                             trackGroupService: trackGroupService,
                             audioService: audioService,
                             playlistTracks: playlistTracks,
-                            isLoadingPlaylistTracks: isLoadingPlaylistTracks,
+                            isLoadingFolderTracks: isLoadingFolderTracks,
                             showingFolderPicker: $showingFolderPicker,
-                            selectedItem: $selectedItem,
+                            selectedItem: selectedItemBinding,
                             isImportingNewFolder: $isImportingNewFolder,
                             initialLoadComplete: initialLoadComplete,
                             onPlaylistTracksChanged: {
-                                if let item = selectedItem {
-                                    Task { await loadPlaylistTracks(for: item) }
-                                }
+                                reloadSelectedItemTracks()
                             }
                         )
                     }
@@ -76,7 +75,24 @@ struct ContentView: View {
                     .padding(.bottom, 20)
                 }
             }
+
+            WaveformAnalysisOverlay(
+                collectionService: collectionService,
+                waveformServiceHolder: waveformServiceHolder
+            )
         }
+        .safeAreaInset(edge: .top) {
+            if let notice = collectionService.upgradeNotice {
+                HStack(alignment: .top) {
+                    Image(systemName: "info.circle")
+                    Text(notice).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Dismiss") { collectionService.upgradeNotice = nil }
+                }
+                .padding()
+                .background(.regularMaterial)
+            }
+        }
+        .environmentObject(waveformServiceHolder)
         .frame(minWidth: 800, minHeight: 600)
         .fileImporter(
             isPresented: $showingFolderPicker,
@@ -102,9 +118,6 @@ struct ContentView: View {
             Button("OK") { }
         } message: {
             Text(errorMessage)
-        }
-        .onChange(of: selectedItem) { newItem in
-            handleSelectedItemChange(newItem)
         }
         .onChange(of: menuActionState.shouldOpenFolder) { shouldOpen in
             if shouldOpen {
@@ -154,28 +167,19 @@ struct ContentView: View {
             let newTrackIds = Set(newTracks.compactMap(\.id))
             let tracksAddedOrRemoved = oldTrackIds != newTrackIds
             
-            if tracksAddedOrRemoved, let item = selectedItem {
-                print("[ContentView] track structure changed, reloading playlist tracks for \(item.name)")
-                Task { await loadPlaylistTracks(for: item) }
-            } else if let item = selectedItem {
-                // For metadata-only changes, update playlist tracks in place
-                print("[ContentView] metadata changed, updating playlist tracks in place for \(item.name)")
-                Task { @MainActor in
-                    // Update existing playlist tracks with new metadata
-                    playlistTracks = playlistTracks.compactMap { playlistTrack in
-                        if let trackId = playlistTrack.id,
-                           let updatedTrack = newTracks.first(where: { $0.id == trackId }) {
-                            return updatedTrack
-                        }
-                        return playlistTrack
-                    }
-                }
+            if tracksAddedOrRemoved, selectedItem != nil {
+                print("[ContentView] track structure changed, reloading playlist tracks")
+                reloadSelectedItemTracks()
+            } else if selectedItem != nil {
+                print("[ContentView] metadata changed, updating playlist tracks in place")
+                playlistTracks = collectionService.tracks(ids: playlistTracks.compactMap(\.id))
             }
             
             // Update previous tracks for next comparison
             previousTracks = newTracks
         }
         .onAppear {
+            waveformServiceHolder.ensure(collectionService: collectionService)
             restoreBackupMenuState.refresh(collectionService: collectionService)
             if !hasAttemptedAutoLoad {
                 hasAttemptedAutoLoad = true
@@ -208,6 +212,8 @@ struct ContentView: View {
                                 deletedTrackIds: deletes,
                                 movedUpdates: moves
                             )
+                            await playlistService.removeDeletedTrackIdsFromPlaylists(deletes)
+                            reloadSelectedItemTracks()
                         } catch {
                             await MainActor.run {
                                 // Show error alert to user
@@ -221,6 +227,22 @@ struct ContentView: View {
         }
     }
     
+    private func openCollection(_ definition: CollectionDefinition) async throws {
+        // Detach readers of the old handle even if the new collection cannot
+        // be upgraded. Only hand out the replacement after a successful commit.
+        playlistService.closeCollection()
+        trackGroupService.setDatabase(nil, databaseQueue: nil)
+        selectedItemBinding.wrappedValue = nil
+        try await collectionService.openCollection(definition)
+        playlistService.setDatabase(
+            collectionService.getDatabase(),
+            collectionDefinition: definition,
+            databaseQueue: collectionService.databaseQueue,
+            collectionService: collectionService
+        )
+        trackGroupService.setDatabase(collectionService.getDatabase(), databaseQueue: collectionService.databaseQueue)
+    }
+
     private func restoreCollectionFromBackupFile(_ backupURL: URL) async {
         guard let definition = collectionService.getActiveCollection() else {
             await MainActor.run {
@@ -231,15 +253,11 @@ struct ContentView: View {
         }
         do {
             try await collectionService.restoreFromBackup(backupFileURL: backupURL)
-            try await collectionService.openCollection(definition)
-            playlistService.setDatabase(
-                collectionService.getDatabase(),
-                collectionDefinition: definition,
-                databaseQueue: collectionService.databaseQueue,
-                collectionService: collectionService
-            )
-            trackGroupService.setDatabase(collectionService.getDatabase(), databaseQueue: collectionService.databaseQueue)
+            try await openCollection(definition)
             try await collectionService.loadAllTracks()
+            await MainActor.run {
+                waveformServiceHolder.waveformStore.invalidateAll()
+            }
             try await playlistService.loadFolders()
             try await playlistService.loadPlaylists()
             try await trackGroupService.loadGroups()
@@ -277,110 +295,77 @@ struct ContentView: View {
         print("No last folder to load or failed to load last folder")
     }
     
-    private func handleSelectedItemChange(_ newItem: SelectableItem?) {
-        if let item = newItem {
-            Task {
-                await loadPlaylistTracks(for: item)
+    /// Keep `playlistTracks` in the same state transaction as `selectedItem`.
+    /// Updating them in `onChange` lets SwiftUI render one frame with a playlist
+    /// selected and an empty/stale filter, which rebuilds the full library table.
+    private var selectedItemBinding: Binding<SelectableItem?> {
+        Binding(
+            get: { selectedItem },
+            set: { newValue in
+                selectedItem = newValue
+                handleSelectedItemChange(newValue)
             }
-        } else {
+        )
+    }
+
+    private func handleSelectedItemChange(_ newItem: SelectableItem?) {
+        guard let item = newItem else {
             playlistTracks = []
+            isLoadingFolderTracks = false
+            return
+        }
+        switch item {
+        case .playlist:
+            isLoadingFolderTracks = false
+            applyResolvedTracks(for: item)
+        case .folder:
+            playlistTracks = []
+            isLoadingFolderTracks = true
+            Task { await loadFolderTracks(for: item) }
         }
     }
-    
-    private func loadPlaylistTracks(for item: SelectableItem) async {
-        await MainActor.run {
-            isLoadingPlaylistTracks = true
+
+    private func reloadSelectedItemTracks() {
+        guard let item = selectedItem else {
+            playlistTracks = []
+            return
         }
-        
+        switch item {
+        case .playlist:
+            applyResolvedTracks(for: item)
+        case .folder:
+            Task { await loadFolderTracks(for: item) }
+        }
+    }
+
+    private func playlistTrackIds(for playlist: Playlist) -> [Int] {
+        if let fresh = playlistService.playlists.first(where: { $0.id == playlist.id }) {
+            return fresh.trackIds
+        }
+        return playlist.trackIds
+    }
+
+    private func applyResolvedTracks(for item: SelectableItem) {
+        guard case .playlist(let playlist) = item else { return }
+        let trackIds = playlistTrackIds(for: playlist)
+        playlistTracks = collectionService.tracks(ids: trackIds)
+    }
+
+    private func loadFolderTracks(for item: SelectableItem) async {
+        guard case .folder(let folder) = item else { return }
         do {
-            let trackPaths: [String]
-            let itemName: String
-            
-            switch item {
-            case .playlist(let playlist):
-                // Prefer in-memory playlist from service so reloads reflect adds/removes without re-selecting.
-                if let fresh = playlistService.playlists.first(where: { $0.id == playlist.id }) {
-                    trackPaths = fresh.trackPaths
-                } else {
-                    trackPaths = playlist.trackPaths
-                }
-                itemName = playlist.name
-            case .folder(let folder):
-                trackPaths = try await playlistService.getFolderTrackPaths(folderId: folder.id)
-                itemName = folder.name
-            }
-            
-            print("Loading \(item.isFolder ? "folder" : "playlist"): \(itemName)")
-            print("Item has \(trackPaths.count) track paths")
-            print("Collection has \(collectionService.tracks.count) tracks")
-            
-            // Debug: Print first few track paths
-            if !trackPaths.isEmpty {
-                print("First 3 track paths:")
-                for (index, path) in trackPaths.prefix(3).enumerated() {
-                    print("  \(index): \(path)")
-                }
-            }
-            
-            // Debug: Print first few collection track paths
-            if !collectionService.tracks.isEmpty {
-                print("First 3 collection track paths:")
-                for (index, track) in collectionService.tracks.prefix(3).enumerated() {
-                    print("  \(index): \(track.path)")
-                }
-            }
-            
-            // Get tracks that match the track paths
-            // Try exact match first
-            var tracks = collectionService.tracks.filter { track in
-                trackPaths.contains(track.path)
-            }
-            
-            print("Found \(tracks.count) exact matching tracks")
-            
-            // If no exact matches, try filename matching
-            if tracks.isEmpty {
-                tracks = collectionService.tracks.filter { track in
-                    trackPaths.contains { playlistPath in
-                        let trackFilename = URL(fileURLWithPath: track.path).lastPathComponent
-                        let playlistFilename = URL(fileURLWithPath: playlistPath).lastPathComponent
-                        return trackFilename == playlistFilename
-                    }
-                }
-                print("Found \(tracks.count) filename matching tracks")
-            }
-            
-            // If still no matches, try normalized path matching
-            if tracks.isEmpty {
-                tracks = collectionService.tracks.filter { track in
-                    trackPaths.contains { playlistPath in
-                        let normalizedTrackPath = URL(fileURLWithPath: track.path).standardized.path
-                        let normalizedPlaylistPath = URL(fileURLWithPath: playlistPath).standardized.path
-                        return normalizedTrackPath == normalizedPlaylistPath
-                    }
-                }
-                print("Found \(tracks.count) normalized matching tracks")
-            }
-            
-            // Sort tracks according to track order
-            let sortedTracks = trackPaths.compactMap { trackPath in
-                tracks.first { track in
-                    track.path == trackPath || 
-                    URL(fileURLWithPath: track.path).standardized.path == URL(fileURLWithPath: trackPath).standardized.path ||
-                    URL(fileURLWithPath: track.path).lastPathComponent == URL(fileURLWithPath: trackPath).lastPathComponent
-                }
-            }
-            
-            print("Final sorted tracks count: \(sortedTracks.count)")
-            
+            let trackIds = try await playlistService.getFolderTrackIds(folderId: folder.id)
+            let sortedTracks = collectionService.tracks(ids: trackIds)
             await MainActor.run {
+                guard selectedItem?.id == item.id else { return }
                 playlistTracks = sortedTracks
-                isLoadingPlaylistTracks = false
+                isLoadingFolderTracks = false
             }
         } catch {
             await MainActor.run {
+                guard selectedItem?.id == item.id else { return }
                 playlistTracks = []
-                isLoadingPlaylistTracks = false
+                isLoadingFolderTracks = false
                 errorMessage = "Failed to load playlist tracks: \(error.localizedDescription)"
                 showingError = true
             }
@@ -449,13 +434,8 @@ struct ContentView: View {
             )
             
             print("[OpenFolder] Opening collection with DB path: \(definition.dbPath)")
-            try await collectionService.openCollection(definition)
-            print("[OpenFolder] Collection opened")
-            
-            // Set up playlist and track-group services with the same database, collection, and queue
-            playlistService.setDatabase(collectionService.getDatabase(), collectionDefinition: definition, databaseQueue: collectionService.databaseQueue, collectionService: collectionService)
-            trackGroupService.setDatabase(collectionService.getDatabase(), databaseQueue: collectionService.databaseQueue)
-            
+            try await openCollection(definition)
+
             // If we just created a DB, import all audio files under the selected folder
             if dbAtRoot == nil {
                 print("[OpenFolder] Importing audio files under root: \(url.path)")
@@ -472,6 +452,9 @@ struct ContentView: View {
             // Load tracks, folders, then playlists sequentially to avoid concurrent access to the same SQLite connection
             print("[OpenFolder] Loading tracks...")
             try await collectionService.loadAllTracks()
+            await MainActor.run {
+                waveformServiceHolder.waveformStore.invalidateAll()
+            }
             print("[OpenFolder] Tracks loaded: \(collectionService.tracks.count)")
             try await playlistService.loadFolders()
             print("[OpenFolder] Folders loaded: \(playlistService.folders.count)")
@@ -491,10 +474,12 @@ struct ContentView: View {
             // Trigger waveform processing for newly added tracks (if any)
             if !collectionService.pendingWaveformTrackIds.isEmpty {
                 print("[OpenFolder] Queuing waveform processing for \(collectionService.pendingWaveformTrackIds.count) tracks")
-                let waveformService = WaveformProcessingService(collectionService: collectionService)
+                await MainActor.run {
+                    waveformServiceHolder.ensure(collectionService: collectionService)
+                }
                 let idSet = Set(collectionService.pendingWaveformTrackIds)
                 for track in collectionService.tracks where track.id.map({ idSet.contains($0) }) == true {
-                    waveformService.analyzeIfMissing(track)
+                    waveformServiceHolder.service?.analyzeIfMissing(track)
                 }
                 collectionService.pendingWaveformTrackIds.removeAll()
                 print("[OpenFolder] Waveform queueing done")
@@ -556,18 +541,19 @@ struct ContentView: View {
             try await collectionService.clearAllWaveformData()
             print("[ContentView] ✅ Cleared all waveform data")
             
-            // Create waveform service and regenerate for all tracks
-            let waveformService = WaveformProcessingService(collectionService: collectionService)
-            
-            // Process all tracks that have valid files
+            await MainActor.run {
+                waveformServiceHolder.ensure(collectionService: collectionService)
+                waveformServiceHolder.waveformStore.invalidateAll()
+            }
+
             let tracksToProcess = collectionService.tracks.filter { track in
-                !track.isUrl && track.waveformData == nil
+                track.needsWaveformAnalysis
             }
             
             print("[ContentView] 📊 Regenerating waveforms for \(tracksToProcess.count) tracks")
             
             for track in tracksToProcess {
-                waveformService.analyzeIfMissing(track)
+                waveformServiceHolder.service?.analyzeIfMissing(track)
             }
             
             print("[ContentView] ✅ Waveform regeneration queued for all tracks")

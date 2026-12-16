@@ -12,12 +12,11 @@ class CollectionService: ObservableObject {
     // MARK: - Constants
     private let databaseVersion = 7
     private let tableMusic = "music"
-    private let tablePlaylists = "playlists"
-    private let tablePlaylistTracks = "playlist_tracks"
     private let tableLocalRoots = "local_root_folders"
     private let tableUiSettings = "ui_settings"
     private let tableTrackGroups = "track_groups"
     private let tableTrackGroupMembers = "track_group_members"
+    private let tableWaveforms = "waveforms"
     
     // Column names for music table
     private let columnId = "id"
@@ -41,16 +40,82 @@ class CollectionService: ObservableObject {
     private let columnGeneralTags = "generalTags"
     private let columnDateAdded = "dateAdded"
     
-    // Explicit column selection to guarantee order across different DB schemas
+    // Explicit column selection to guarantee order across different DB schemas.
+    // Waveform samples live in `waveforms`; this list is metadata only.
     private var selectTrackColumns: String {
-        "\(columnId), \(columnTitle), \(columnArtist), \(columnAlbum), \(columnAlbumArtist), \(columnComposer), \(columnGenre), \(columnYear), \(columnTrackNumber), \(columnDiscNumber), \(columnBpm), \(columnPath), \(columnIsUrl), \(columnDuration), \(columnTimeMarkers), \(columnWaveformData), \(columnRating), \(columnComment), \(columnGeneralTags), \(columnDateAdded)"
+        let t = tableMusic
+        return "\(t).\(columnId), \(t).\(columnTitle), \(t).\(columnArtist), \(t).\(columnAlbum), \(t).\(columnAlbumArtist), \(t).\(columnComposer), \(t).\(columnGenre), \(t).\(columnYear), \(t).\(columnTrackNumber), \(t).\(columnDiscNumber), \(t).\(columnBpm), \(t).\(columnPath), \(t).\(columnIsUrl), \(t).\(columnDuration), \(t).\(columnTimeMarkers), \(t).\(columnRating), \(t).\(columnComment), \(t).\(columnGeneralTags), \(t).\(columnDateAdded)"
     }
+
+    private var selectTracksFromMusicSQL: String {
+        """
+        SELECT \(selectTrackColumns),
+               CASE WHEN w.track_id IS NULL THEN 0 WHEN w.bin_count = 0 THEN 1 ELSE 2 END
+        FROM \(tableMusic)
+        LEFT JOIN \(tableWaveforms) w ON w.track_id = \(tableMusic).\(columnId)
+        """
+    }
+
+    private let iso8601DateFormatter = ISO8601DateFormatter()
     
     // MARK: - Properties
-    @Published var tracks: [Track] = []
+    private var _tracks: [Track] = []
+    private var tracksById: [Int: Track] = [:]
+    private let tracksSubject = CurrentValueSubject<[Track], Never>([])
+    var tracks: [Track] {
+        get { _tracks }
+        set {
+            _tracks = newValue
+            rebuildTracksById()
+            tracksSubject.send(newValue)
+            refreshMissingWaveformCount()
+            objectWillChange.send()
+        }
+    }
+
+    /// Ordered lookup of in-memory tracks by `music.id`. Missing ids are skipped.
+    func tracks(ids: [Int]) -> [Track] {
+        ids.compactMap { tracksById[$0] }
+    }
+
+    func track(id: Int) -> Track? {
+        tracksById[id]
+    }
+
+    private func rebuildTracksById() {
+        var index: [Int: Track] = [:]
+        index.reserveCapacity(_tracks.count)
+        for track in _tracks {
+            if let id = track.id {
+                index[id] = track
+            }
+        }
+        tracksById = index
+    }
+
+    func makePlaylistPathLookup() -> PlaylistPathLookup {
+        let pairs = _tracks.compactMap { track -> (id: Int, path: String)? in
+            guard let id = track.id else { return nil }
+            return (id, track.path)
+        }
+        return PlaylistPathLookup(
+            idAndPaths: pairs,
+            collectionRootPath: activeCollectionDefinition?.rootPath,
+            databasePath: activeCollectionDefinition?.dbPath
+        )
+    }
+    var tracksPublisher: AnyPublisher<[Track], Never> {
+        tracksSubject.eraseToAnyPublisher()
+    }
     @Published var isLoading = false
     @Published var errorMessage: String?
+    @Published var upgradeNotice: String?
     @Published var globalTags: [TagDefinition] = []
+    /// Local tracks that still have no waveform (`nil`). Empty arrays are treated as processed (e.g. missing file).
+    private(set) var missingWaveformCount = 0
+    /// Lightweight per-track waveform completion. Does not republish the full `tracks` array.
+    let waveformDidUpdate = PassthroughSubject<(trackId: Int, bins: [Double]), Never>()
+    weak var waveformStatus: WaveformStatusModel?
     var pendingWaveformTrackIds: [Int] = []
     
     private var database: OpaquePointer?
@@ -84,15 +149,13 @@ class CollectionService: ObservableObject {
     func openCollection(_ definition: CollectionDefinition) async throws {
         await MainActor.run {
             isLoading = true
+            upgradeNotice = nil
             errorMessage = nil
         }
         
         print("Opening collection: \(definition.name) (\(definition.type.rawValue))")
         
         do {
-            closeCollection()
-            activeCollectionDefinition = definition
-            
             // Ensure directories exist
             if definition.type == .shared {
                 let dbDir = URL(fileURLWithPath: definition.rootPath!)
@@ -105,10 +168,17 @@ class CollectionService: ObservableObject {
                 try FileManager.default.createDirectory(at: dbDir, withIntermediateDirectories: true)
             }
             
-            try openDatabase(path: definition.dbPath)
-            print("Database opened at: \(definition.dbPath)")
-            try ensureUiSettingsTable()
-            
+            let report = try databaseQueue.sync {
+                closeCollection()
+                let (handle, report) = try openDatabase(path: definition.dbPath, rootPath: definition.rootPath)
+                database = handle
+                activeCollectionDefinition = definition
+                isReadOnlyMode = sqlite3_db_readonly(handle, "main") == 1
+                installAutoBackupMutationHook()
+                return report
+            }
+            await MainActor.run { upgradeNotice = report.notice }
+
             if definition.type == .local {
                 // For local collections, the root folder is the folder containing the database
                 let dbURL = URL(fileURLWithPath: definition.dbPath)
@@ -123,9 +193,7 @@ class CollectionService: ObservableObject {
             
         } catch {
             print("Error opening collection \(definition.name): \(error)")
-            activeCollectionDefinition = nil
-            database = nil
-            localCollectionRootFolders = []
+            await MainActor.run { isLoading = false }
             throw error
         }
         
@@ -144,7 +212,7 @@ class CollectionService: ObservableObject {
     func closeCollection() {
         if let db = database {
             sqlite3_update_hook(db, nil, nil)
-            sqlite3_close(db)
+            sqlite3_close_v2(db)
             database = nil
         }
         
@@ -152,8 +220,8 @@ class CollectionService: ObservableObject {
         localCollectionRootFolders = []
         isReadOnlyMode = false
         
-        DispatchQueue.main.async {
-            self.tracks = []
+        DispatchQueue.main.async { [weak self] in
+            self?.tracks = []
         }
     }
     
@@ -187,372 +255,45 @@ class CollectionService: ObservableObject {
     }
     
     // MARK: - Database Operations
-    private func openDatabase(path: String) throws {
-        // Handle path encoding issues (backslashes, spaces, etc.)
+    private func openDatabase(path: String, rootPath: String?, create: Bool = false) throws -> (OpaquePointer, CollectionUpgrade.Report) {
         let cleanPath = path.replacingOccurrences(of: "\\", with: "/")
-        
-        // Check if file exists and is readable
-        let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: cleanPath) else {
-            throw CollectionError.databaseOpenFailed(message: "Database file does not exist at path: \(cleanPath)")
+        var handle: OpaquePointer?
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | (create ? SQLITE_OPEN_CREATE : 0)
+        var result = sqlite3_open_v2(cleanPath, &handle, flags, nil)
+        if result != SQLITE_OK && !create {
+            sqlite3_close(handle)
+            handle = nil
+            result = sqlite3_open_v2(cleanPath, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil)
         }
-        
-        // Note: File permissions are checked in ContentView before calling this method
-        // Security-scoped URLs may not report correct permissions here
-        
-        print("Attempting to open database at: \(cleanPath)")
-        
-        // FULLMUTEX: serialized access so the same connection is safe across databaseQueue, main thread
-        // (e.g. searchTracks vs loadAllTracks / VACUUM INTO backup). Without this, libsqlite3 may assert:
-        // "illegal multi-threaded access to database connection".
-        let openFlagsRW = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
-        let openFlagsRO = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
-        var result = sqlite3_open_v2(cleanPath, &database, openFlagsRW, nil)
-        if result != SQLITE_OK {
-            print("Read-write mode failed, trying read-only mode")
-            result = sqlite3_open_v2(cleanPath, &database, openFlagsRO, nil)
-            if result == SQLITE_OK {
-                print("Database opened in read-only mode")
-                isReadOnlyMode = true
+        guard result == SQLITE_OK, let db = handle else {
+            let message = String(cString: sqlite3_errmsg(handle))
+            sqlite3_close(handle)
+            throw CollectionError.databaseOpenFailed(message: message)
+        }
+        do {
+            sqlite3_busy_timeout(db, 30_000)
+            let upgrade = CollectionUpgrade(db: db, rootPath: rootPath)
+            let report = try upgrade.run(createIfEmpty: create)
+            // Change connection settings only after the fully synchronous upgrade.
+            if sqlite3_db_readonly(db, "main") == 0 {
+                sqlite3_exec(db, "PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL", nil, nil, nil)
             }
-        }
-        if result != SQLITE_OK {
-            let errorMessage = String(cString: sqlite3_errmsg(database))
-            sqlite3_close(database)
-            database = nil
-            throw CollectionError.databaseOpenFailed(message: "SQLite error: \(errorMessage)")
-        }
-        
-        // Configure database for better compatibility and stability
-        // Use DELETE journal mode to avoid creating separate journal files
-        let journalModeResult = sqlite3_exec(database, "PRAGMA journal_mode = DELETE", nil, nil, nil)
-        if journalModeResult != SQLITE_OK {
-            print("Warning: Could not set journal mode to DELETE")
-        }
-        
-        // Set synchronous mode to NORMAL for better performance while maintaining safety
-        let synchronousResult = sqlite3_exec(database, "PRAGMA synchronous = NORMAL", nil, nil, nil)
-        if synchronousResult != SQLITE_OK {
-            print("Warning: Could not set synchronous mode")
-        }
-        
-        // Set busy timeout to handle concurrent access
-        let timeoutResult = sqlite3_busy_timeout(database, 30000) // 30 seconds
-        if timeoutResult != SQLITE_OK {
-            print("Warning: Could not set busy timeout")
-        }
-        
-        // Disable WAL mode explicitly to avoid journal file issues
-        let walResult = sqlite3_exec(database, "PRAGMA journal_mode = DELETE", nil, nil, nil)
-        if walResult != SQLITE_OK {
-            print("Warning: Could not disable WAL mode")
-        }
-        
-        // Set temp store to memory to avoid creating temporary files
-        let tempStoreResult = sqlite3_exec(database, "PRAGMA temp_store = MEMORY", nil, nil, nil)
-        if tempStoreResult != SQLITE_OK {
-            print("Warning: Could not set temp store to memory")
-        }
-        
-        // Enable foreign keys
-        let enableFKResult = sqlite3_exec(database, "PRAGMA foreign_keys = ON", nil, nil, nil)
-        if enableFKResult != SQLITE_OK {
-            print("Warning: Could not enable foreign keys")
-        }
-        
-        // Create performance indexes for track groups
-        try createTrackGroupIndexes()
-        
-        print("Successfully opened database")
-        
-        // Check and migrate database schema if needed
-        try migrateDatabaseSchema()
-        
-        installAutoBackupMutationHook()
-    }
-    
-    // MARK: - Database Migration
-    private func migrateDatabaseSchema() throws {
-        guard let db = database else { throw CollectionError.databaseNotOpen }
-        
-        // Check if dateAdded column exists
-        let checkColumnSQL = "PRAGMA table_info(\(tableMusic))"
-        var statement: OpaquePointer?
-        
-        if sqlite3_prepare_v2(db, checkColumnSQL, -1, &statement, nil) == SQLITE_OK {
-            defer { sqlite3_finalize(statement) }
-            
-            var hasDateAddedColumn = false
-            while sqlite3_step(statement) == SQLITE_ROW {
-                let columnName = String(cString: sqlite3_column_text(statement, 1))
-                if columnName == columnDateAdded {
-                    hasDateAddedColumn = true
-                    break
-                }
-            }
-            
-            if !hasDateAddedColumn {
-                print("🔧 Adding dateAdded column to existing database...")
-                let addColumnSQL = "ALTER TABLE \(tableMusic) ADD COLUMN \(columnDateAdded) TEXT DEFAULT ''"
-                
-                if sqlite3_exec(db, addColumnSQL, nil, nil, nil) != SQLITE_OK {
-                    let errorMessage = String(cString: sqlite3_errmsg(db))
-                    print("⚠️ Failed to add dateAdded column: \(errorMessage)")
-                    // Don't throw error as this is not critical for basic functionality
-                } else {
-                    print("✅ Successfully added dateAdded column")
-                    
-                    // Set a default date for existing tracks (use a date in the past to indicate they were added before this feature)
-                    let defaultDate = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-86400 * 30)) // 30 days ago
-                    let updateExistingSQL = "UPDATE \(tableMusic) SET \(columnDateAdded) = '\(defaultDate)' WHERE \(columnDateAdded) = '' OR \(columnDateAdded) IS NULL"
-                    
-                    if sqlite3_exec(db, updateExistingSQL, nil, nil, nil) != SQLITE_OK {
-                        let errorMessage = String(cString: sqlite3_errmsg(db))
-                        print("⚠️ Failed to set default dates for existing tracks: \(errorMessage)")
-                    } else {
-                        print("✅ Successfully set default dates for existing tracks")
-                    }
-                }
-            }
-        }
-        
-        // Check if track groups tables exist and create them if needed
-        try migrateTrackGroupsTables()
-    }
-    
-    /// Creates performance indexes for track group operations
-    private func createTrackGroupIndexes() throws {
-        guard let db = database else { throw CollectionError.databaseNotOpen }
-        
-        let indexes = [
-            // Index for fast group lookup by main track ID
-            "CREATE INDEX IF NOT EXISTS idx_track_groups_main_track_id ON \(tableTrackGroups) (main_track_id)",
-            
-            // Index for fast member lookup by track ID
-            "CREATE INDEX IF NOT EXISTS idx_track_group_members_track_id ON \(tableTrackGroupMembers) (track_id)",
-            
-            // Index for fast member lookup by group ID
-            "CREATE INDEX IF NOT EXISTS idx_track_group_members_group_id ON \(tableTrackGroupMembers) (group_id)",
-            
-            // Composite index for efficient joins
-            "CREATE INDEX IF NOT EXISTS idx_track_group_members_composite ON \(tableTrackGroupMembers) (group_id, track_id)",
-            
-            // Index for group name searches (if needed for UI)
-            "CREATE INDEX IF NOT EXISTS idx_track_groups_name ON \(tableTrackGroups) (name)",
-            
-            // Index for date-based queries
-            "CREATE INDEX IF NOT EXISTS idx_track_groups_date_created ON \(tableTrackGroups) (date_created)"
-        ]
-        
-        for indexSQL in indexes {
-            let result = sqlite3_exec(db, indexSQL, nil, nil, nil)
-            if result != SQLITE_OK {
-                let errorMessage = String(cString: sqlite3_errmsg(db))
-                print("⚠️ Failed to create index: \(errorMessage)")
-                // Don't throw error as indexes are performance optimizations, not critical
-            }
-        }
-        
-        print("✅ Created performance indexes for track groups")
-    }
-    
-    private func migrateTrackGroupsTables() throws {
-        guard let db = database else { throw CollectionError.databaseNotOpen }
-        
-        // Check if track_groups table exists
-        let checkTrackGroupsTableSQL = "SELECT name FROM sqlite_master WHERE type='table' AND name='\(tableTrackGroups)'"
-        var statement: OpaquePointer?
-        
-        var trackGroupsTableExists = false
-        if sqlite3_prepare_v2(db, checkTrackGroupsTableSQL, -1, &statement, nil) == SQLITE_OK {
-            defer { sqlite3_finalize(statement) }
-            if sqlite3_step(statement) == SQLITE_ROW {
-                trackGroupsTableExists = true
-            }
-        }
-        
-        if !trackGroupsTableExists {
-            print("🔧 Creating track_groups table...")
-            let createTrackGroupsSQL = """
-            CREATE TABLE \(tableTrackGroups) (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL DEFAULT '',
-                main_track_id INTEGER NOT NULL,
-                date_created TEXT NOT NULL,
-                is_expanded INTEGER NOT NULL DEFAULT 0,
-                FOREIGN KEY (main_track_id) REFERENCES \(tableMusic) (id) ON DELETE CASCADE
-            )
-            """
-            
-            if sqlite3_exec(db, createTrackGroupsSQL, nil, nil, nil) != SQLITE_OK {
-                let errorMessage = String(cString: sqlite3_errmsg(db))
-                throw CollectionError.queryFailed(message: "Failed to create track_groups table: \(errorMessage)")
-            } else {
-                print("✅ Successfully created track_groups table")
-            }
-        }
-        
-        // Check if track_group_members table exists
-        let checkTrackGroupMembersTableSQL = "SELECT name FROM sqlite_master WHERE type='table' AND name='\(tableTrackGroupMembers)'"
-        var membersStatement: OpaquePointer?
-        
-        var trackGroupMembersTableExists = false
-        if sqlite3_prepare_v2(db, checkTrackGroupMembersTableSQL, -1, &membersStatement, nil) == SQLITE_OK {
-            defer { sqlite3_finalize(membersStatement) }
-            if sqlite3_step(membersStatement) == SQLITE_ROW {
-                trackGroupMembersTableExists = true
-            }
-        }
-        
-        if !trackGroupMembersTableExists {
-            print("🔧 Creating track_group_members table...")
-            let createTrackGroupMembersSQL = """
-            CREATE TABLE \(tableTrackGroupMembers) (
-                group_id TEXT NOT NULL,
-                track_id INTEGER NOT NULL,
-                PRIMARY KEY (group_id, track_id),
-                FOREIGN KEY (group_id) REFERENCES \(tableTrackGroups) (id) ON DELETE CASCADE,
-                FOREIGN KEY (track_id) REFERENCES \(tableMusic) (id) ON DELETE CASCADE
-            )
-            """
-            
-            if sqlite3_exec(db, createTrackGroupMembersSQL, nil, nil, nil) != SQLITE_OK {
-                let errorMessage = String(cString: sqlite3_errmsg(db))
-                throw CollectionError.queryFailed(message: "Failed to create track_group_members table: \(errorMessage)")
-            } else {
-                print("✅ Successfully created track_group_members table")
-            }
+            sqlite3_exec(db, "PRAGMA temp_store = MEMORY", nil, nil, nil)
+            return (db, report)
+        } catch {
+            sqlite3_close(db)
+            throw error
         }
     }
 
-    // MARK: - Database Creation (for new local collections)
-    /// Creates a new local database file at the given path with the required schema if it doesn't already exist.
+    /// Initialize a separate handle so creating a collection never replaces the live connection.
     func createNewLocalDatabase(at dbPath: String) throws {
-        print("[DBCreate] Requested new DB at: \(dbPath)")
-        let fm = FileManager.default
-        let cleanPath = dbPath.replacingOccurrences(of: "\\", with: "/")
-        let dbURL = URL(fileURLWithPath: cleanPath)
-
-        // Ensure parent directory exists
-        try fm.createDirectory(at: dbURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        print("[DBCreate] Ensured directory exists: \(dbURL.deletingLastPathComponent().path)")
-
-        // Create the file if needed (SQLite will also create, but we keep our openDatabase contract)
-        if !fm.fileExists(atPath: cleanPath) {
-            fm.createFile(atPath: cleanPath, contents: nil)
-            print("[DBCreate] Created empty file at: \(cleanPath)")
-        } else {
-            print("[DBCreate] File already exists, will initialize schema: \(cleanPath)")
-        }
-
-        // Open and initialize schema
-        try openDatabase(path: cleanPath)
-        print("[DBCreate] Opened DB for schema initialization")
-        defer {
-            if let db = database {
-                sqlite3_close(db)
-                database = nil
-            }
-        }
-
-        guard let db = database else { throw CollectionError.databaseNotOpen }
-
-        let createMusicSQL = """
-        CREATE TABLE IF NOT EXISTS \(tableMusic) (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL,
-            artist TEXT,
-            album TEXT,
-            albumArtist TEXT,
-            composer TEXT,
-            genre TEXT,
-            year INTEGER,
-            trackNumber INTEGER,
-            discNumber INTEGER,
-            bpm INTEGER,
-            path TEXT NOT NULL,
-            isUrl INTEGER NOT NULL DEFAULT 0,
-            duration INTEGER,
-            timeMarkers TEXT,
-            waveformData TEXT,
-            rating INTEGER DEFAULT 0,
-            comment TEXT,
-            generalTags TEXT,
-            dateAdded TEXT DEFAULT ''
-        )
-        """
-
-        let createPlaylistsSQL = """
-        CREATE TABLE IF NOT EXISTS \(tablePlaylists) (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL
-        )
-        """
-
-        let createPlaylistTracksSQL = """
-        CREATE TABLE IF NOT EXISTS \(tablePlaylistTracks) (
-            playlist_id TEXT NOT NULL,
-            track_path TEXT NOT NULL,
-            sort_order INTEGER NOT NULL DEFAULT 0
-        )
-        """
-
-        let createLocalRootsSQL = """
-        CREATE TABLE IF NOT EXISTS \(tableLocalRoots) (
-            path TEXT PRIMARY KEY
-        )
-        """
-
-        let createTrackGroupsSQL = """
-        CREATE TABLE IF NOT EXISTS \(tableTrackGroups) (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL DEFAULT '',
-            main_track_id INTEGER NOT NULL,
-            date_created TEXT NOT NULL,
-            is_expanded INTEGER NOT NULL DEFAULT 0,
-            FOREIGN KEY (main_track_id) REFERENCES \(tableMusic) (id) ON DELETE CASCADE
-        )
-        """
-
-        let createTrackGroupMembersSQL = """
-        CREATE TABLE IF NOT EXISTS \(tableTrackGroupMembers) (
-            group_id TEXT NOT NULL,
-            track_id INTEGER NOT NULL,
-            PRIMARY KEY (group_id, track_id),
-            FOREIGN KEY (group_id) REFERENCES \(tableTrackGroups) (id) ON DELETE CASCADE,
-            FOREIGN KEY (track_id) REFERENCES \(tableMusic) (id) ON DELETE CASCADE
-        )
-        """
-
-        let statements = [createMusicSQL, createPlaylistsSQL, createPlaylistTracksSQL, createLocalRootsSQL, createTrackGroupsSQL, createTrackGroupMembersSQL]
-        for sql in statements {
-            print("[DBCreate] Executing SQL: \(sql.replacingOccurrences(of: "\n", with: " "))")
-            if sqlite3_exec(db, sql, nil, nil, nil) != SQLITE_OK {
-                let err = String(cString: sqlite3_errmsg(db))
-                throw CollectionError.queryFailed(message: "Schema creation failed: \(err)")
-            }
-        }
-
-        // Ensure ui_settings exists
-        try ensureUiSettingsTable()
-        print("[DBCreate] Schema created successfully")
+        let directory = URL(fileURLWithPath: dbPath).deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let (db, _) = try openDatabase(path: dbPath, rootPath: nil, create: true)
+        sqlite3_close(db)
     }
 
-    private func ensureUiSettingsTable() throws {
-        guard let db = database else { throw CollectionError.databaseNotOpen }
-        let createTableSQL = """
-        CREATE TABLE IF NOT EXISTS \(tableUiSettings) (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )
-        """
-        let result = sqlite3_exec(db, createTableSQL, nil, nil, nil)
-        if result != SQLITE_OK {
-            let errorMessage = String(cString: sqlite3_errmsg(db))
-            throw CollectionError.queryFailed(message: "Failed creating ui_settings: \(errorMessage)")
-        }
-    }
-    
     private func loadLocalCollectionRootFolders() async throws {
         guard let db = database,
               activeCollectionDefinition?.type == .local else {
@@ -645,7 +386,7 @@ class CollectionService: ObservableObject {
                         self.isLoading = true
                     }
                     
-                    let query = "SELECT \(self.selectTrackColumns) FROM \(self.tableMusic)"
+                    let query = self.selectTracksFromMusicSQL
                     print("🔍 Executing query: \(query)")
                     var statement: OpaquePointer?
                     
@@ -655,92 +396,35 @@ class CollectionService: ObservableObject {
                     if result != SQLITE_OK {
                         let errorMessage = String(cString: sqlite3_errmsg(db))
                         print("❌ Query failed: \(errorMessage)")
-                        continuation.resume(throwing: CollectionError.queryFailed(message: errorMessage))
-                        return
+                        throw CollectionError.queryFailed(message: errorMessage)
                     }
-                    
+
                     var loadedTracks: [Track] = []
                     var failedTracks: [(id: Int, title: String, error: String, rawData: String)] = []
                     var rowCount = 0
                     
-                    while sqlite3_step(statement) == SQLITE_ROW {
+                    var step = sqlite3_step(statement)
+                    while step == SQLITE_ROW {
+                        defer { step = sqlite3_step(statement) }
                         rowCount += 1
                         do {
                             let track = try self.parseTrackFromRow(statement)
                             let resolvedTrack = self.resolveTrackPath(track)
                             loadedTracks.append(resolvedTrack)
                         } catch {
-                            // Enhanced error logging for failed track parsing
-                            let id = Int(sqlite3_column_int(statement, 0))
+                            let id = Int(sqlite3_column_int64(statement, 0))
                             let title = String(cString: sqlite3_column_text(statement, 1))
-                            let artist = String(cString: sqlite3_column_text(statement, 2))
-                            let album = String(cString: sqlite3_column_text(statement, 3))
-                            
-                            // Get raw data for problematic fields
+                            let artist = sqlite3_column_text(statement, 2).map { String(cString: $0) } ?? ""
+                            let album = sqlite3_column_text(statement, 3).map { String(cString: $0) } ?? ""
                             var rawData = "ID: \(id), Title: '\(title)', Artist: '\(artist)', Album: '\(album)'"
                             
-                            // Check for problematic generalTags data
-                            if sqlite3_column_type(statement, 18) != SQLITE_NULL {
-                                let tagsData = String(cString: sqlite3_column_text(statement, 18))
+                            if sqlite3_column_type(statement, 17) != SQLITE_NULL {
+                                let tagsData = String(cString: sqlite3_column_text(statement, 17))
                                 rawData += ", Tags: '\(tagsData)'"
-                                
-                                // Try to identify encoding issues in tags
-                                if let data = tagsData.data(using: .utf8) {
-                                    do {
-                                        let decoder = JSONDecoder()
-                                        let _ = try decoder.decode([String].self, from: data)
-                                        print("🔍 Tags JSON is valid for track \(id)")
-                                    } catch {
-                                        print("🚨 JSON decode error for track \(id) tags: \(error)")
-                                        print("🚨 Raw tags data: '\(tagsData)'")
-                                        print("🚨 Data length: \(data.count) bytes")
-                                        
-                                        // Try different encodings
-                                        if let dataUTF16 = tagsData.data(using: .utf16) {
-                                            print("🚨 UTF-16 data length: \(dataUTF16.count) bytes")
-                                        }
-                                        if let dataASCII = tagsData.data(using: .ascii) {
-                                            print("🚨 ASCII data length: \(dataASCII.count) bytes")
-                                        }
-                                    }
-                                } else {
-                                    print("🚨 Cannot convert tags data to UTF-8 for track \(id)")
-                                    print("🚨 Raw tags string: '\(tagsData)'")
-                                }
                             }
-                            
-                            // Check for problematic timeMarkers data
                             if sqlite3_column_type(statement, 14) != SQLITE_NULL {
                                 let markersData = String(cString: sqlite3_column_text(statement, 14))
                                 rawData += ", Markers: '\(markersData)'"
-                                
-                                if let data = markersData.data(using: .utf8) {
-                                    do {
-                                        let decoder = JSONDecoder()
-                                        let _ = try decoder.decode([TimeMarker].self, from: data)
-                                        print("🔍 Markers JSON is valid for track \(id)")
-                                    } catch {
-                                        print("🚨 JSON decode error for track \(id) markers: \(error)")
-                                        print("🚨 Raw markers data: '\(markersData)'")
-                                    }
-                                }
-                            }
-                            
-                            // Check for problematic waveformData
-                            if sqlite3_column_type(statement, 15) != SQLITE_NULL {
-                                let waveformData = String(cString: sqlite3_column_text(statement, 15))
-                                rawData += ", Waveform: '\(waveformData.prefix(100))...'"
-                                
-                                if let data = waveformData.data(using: .utf8) {
-                                    do {
-                                        let decoder = JSONDecoder()
-                                        let _ = try decoder.decode([Double].self, from: data)
-                                        print("🔍 Waveform JSON is valid for track \(id)")
-                                    } catch {
-                                        print("🚨 JSON decode error for track \(id) waveform: \(error)")
-                                        print("🚨 Raw waveform data (first 200 chars): '\(waveformData.prefix(200))'")
-                                    }
-                                }
                             }
                             
                             failedTracks.append((id: id, title: title, error: error.localizedDescription, rawData: rawData))
@@ -749,35 +433,34 @@ class CollectionService: ObservableObject {
                         }
                     }
                     
-                    // Log summary of failed tracks
+                    guard step == SQLITE_DONE else {
+                        throw CollectionError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
+                    }
                     if !failedTracks.isEmpty {
                         print("🚨 DATABASE LOADING ERRORS SUMMARY:")
                         print("🚨 Total tracks processed: \(rowCount)")
                         print("🚨 Successfully loaded: \(loadedTracks.count)")
                         print("🚨 Failed to load: \(failedTracks.count)")
-                        print("🚨 Failed tracks details:")
                         for failed in failedTracks {
                             print("   - ID: \(failed.id), Title: '\(failed.title)'")
                             print("     Error: \(failed.error)")
                             print("     Raw data: \(failed.rawData)")
-                            print("")
                         }
                     }
                     
-
-                    
+                    let sortedTracks = loadedTracks.sorted()
                     DispatchQueue.main.async {
-                        self.tracks = loadedTracks.sorted()
+                        self.tracks = sortedTracks
                         self.isLoading = false
+                        continuation.resume()
                     }
                     
                     print("✅ Loaded \(loadedTracks.count) tracks from database")
                     if !failedTracks.isEmpty {
                         print("⚠️  \(failedTracks.count) tracks failed to load due to metadata encoding issues")
                     }
-                    
-                    continuation.resume()
                 } catch {
+                    DispatchQueue.main.async { self.isLoading = false }
                     continuation.resume(throwing: error)
                 }
             }
@@ -940,8 +623,8 @@ class CollectionService: ObservableObject {
                     // Explicit INSERT with all relevant columns to ensure correct mapping
                     let insertSQL = """
                         INSERT INTO \(self.tableMusic) (
-                            \(self.columnTitle), \(self.columnArtist), \(self.columnAlbum), \(self.columnAlbumArtist), \(self.columnComposer), \(self.columnGenre), \(self.columnYear), \(self.columnTrackNumber), \(self.columnDiscNumber), \(self.columnBpm), \(self.columnPath), \(self.columnIsUrl), \(self.columnDuration), \(self.columnTimeMarkers), \(self.columnWaveformData), \(self.columnRating), \(self.columnComment), \(self.columnGeneralTags), \(self.columnDateAdded)
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '[]', NULL, 0, '', '[]', ?)
+                            \(self.columnTitle), \(self.columnArtist), \(self.columnAlbum), \(self.columnAlbumArtist), \(self.columnComposer), \(self.columnGenre), \(self.columnYear), \(self.columnTrackNumber), \(self.columnDiscNumber), \(self.columnBpm), \(self.columnPath), \(self.columnIsUrl), \(self.columnDuration), \(self.columnTimeMarkers), \(self.columnRating), \(self.columnComment), \(self.columnGeneralTags), \(self.columnDateAdded)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '[]', 0, '', '[]', ?)
                     """
                     print("🔍 [CollectionService] addLocalFile - SQL: \(insertSQL)")
                     var stmt: OpaquePointer?
@@ -1036,7 +719,7 @@ class CollectionService: ObservableObject {
                     var verifyStmt: OpaquePointer?
                     if sqlite3_prepare_v2(db, verifySQL, -1, &verifyStmt, nil) == SQLITE_OK {
                         defer { sqlite3_finalize(verifyStmt) }
-                        sqlite3_bind_int(verifyStmt, 1, Int32(newId))
+                        sqlite3_bind_int64(verifyStmt, 1, Int64(newId))
                         if sqlite3_step(verifyStmt) == SQLITE_ROW {
                             let storedTitle = String(cString: sqlite3_column_text(verifyStmt, 1))
                             let storedArtist = String(cString: sqlite3_column_text(verifyStmt, 2))
@@ -1069,7 +752,7 @@ class CollectionService: ObservableObject {
                         isUrl: false,
                         duration: durationMs,
                         timeMarkers: [],
-                        waveformData: nil,
+                        waveformStatus: .missing,
                         rating: 0,
                         comment: "",
                         generalTags: [],
@@ -1174,6 +857,7 @@ class CollectionService: ObservableObject {
         
         // Clean up track group relationships before deleting the track
         try cleanupTrackGroupRelationships(trackId: id)
+        deleteWaveformRow(trackId: id, db: db)
         
         var stmt: OpaquePointer?
         let sql = "DELETE FROM \(tableMusic) WHERE \(columnId) = ?"
@@ -1182,7 +866,7 @@ class CollectionService: ObservableObject {
             throw CollectionError.queryFailed(message: err)
         }
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int(stmt, 1, Int32(id))
+        sqlite3_bind_int64(stmt, 1, Int64(id))
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             let err = String(cString: sqlite3_errmsg(db))
             throw CollectionError.queryFailed(message: err)
@@ -1242,7 +926,7 @@ class CollectionService: ObservableObject {
         }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_text(stmt, 1, newPath, -1, nil)
-        sqlite3_bind_int(stmt, 2, Int32(trackId))
+        sqlite3_bind_int64(stmt, 2, Int64(trackId))
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             let err = String(cString: sqlite3_errmsg(db))
             throw CollectionError.queryFailed(message: err)
@@ -1277,10 +961,10 @@ class CollectionService: ObservableObject {
     }
     
     private func parseTrackFromRow(_ statement: OpaquePointer?) throws -> Track {
-        let id = Int(sqlite3_column_int(statement, 0))
+        let id = Int(sqlite3_column_int64(statement, 0))
         let title = String(cString: sqlite3_column_text(statement, 1))
-        let artist = String(cString: sqlite3_column_text(statement, 2))
-        let album = String(cString: sqlite3_column_text(statement, 3))
+        let artist = sqlite3_column_text(statement, 2).map { String(cString: $0) } ?? ""
+        let album = sqlite3_column_text(statement, 3).map { String(cString: $0) } ?? ""
         
         // Optional metadata fields
         let albumArtist = sqlite3_column_type(statement, 4) != SQLITE_NULL ? String(cString: sqlite3_column_text(statement, 4)) : nil
@@ -1310,50 +994,18 @@ class CollectionService: ObservableObject {
             timeMarkers = []
         }
         
-        // Parse waveform data with enhanced error handling
-        let waveformData: [Double]?
-        if sqlite3_column_type(statement, 15) != SQLITE_NULL {
-            let waveformJson = String(cString: sqlite3_column_text(statement, 15))
-            do {
-                waveformData = try parseWaveformData(from: waveformJson)
-            } catch {
-                print("🚨 Failed to parse waveform data for track \(id): \(error)")
-                print("🚨 Raw waveform data (first 200 chars): '\(waveformJson.prefix(200))'")
-                throw CollectionError.invalidData
-            }
-        } else {
-            waveformData = nil
-        }
-        
-        let rating = Int(sqlite3_column_int(statement, 16))
-        let comment = sqlite3_column_type(statement, 17) != SQLITE_NULL ? String(cString: sqlite3_column_text(statement, 17)) : ""
+        let rating = Int(sqlite3_column_int(statement, 15))
+        let comment = sqlite3_column_type(statement, 16) != SQLITE_NULL ? String(cString: sqlite3_column_text(statement, 16)) : ""
         
         // Parse general tags with enhanced error handling
         let generalTags: [String]
-        if sqlite3_column_type(statement, 18) != SQLITE_NULL {
-            let tagsJson = String(cString: sqlite3_column_text(statement, 18))
+        if sqlite3_column_type(statement, 17) != SQLITE_NULL {
+            let tagsJson = String(cString: sqlite3_column_text(statement, 17))
             do {
                 generalTags = try parseGeneralTags(from: tagsJson)
             } catch {
                 print("🚨 Failed to parse general tags for track \(id): \(error)")
                 print("🚨 Raw tags data: '\(tagsJson)'")
-                print("🚨 Tags data length: \(tagsJson.count) characters")
-                
-                // Try to identify the specific encoding issue
-                if let data = tagsJson.data(using: .utf8) {
-                    print("🚨 UTF-8 data length: \(data.count) bytes")
-                } else {
-                    print("🚨 Cannot convert tags to UTF-8 data")
-                }
-                
-                // Try alternative encodings
-                if let dataUTF16 = tagsJson.data(using: .utf16) {
-                    print("🚨 UTF-16 data length: \(dataUTF16.count) bytes")
-                }
-                if let dataASCII = tagsJson.data(using: .ascii) {
-                    print("🚨 ASCII data length: \(dataASCII.count) bytes")
-                }
-                
                 throw CollectionError.invalidData
             }
         } else {
@@ -1362,18 +1014,18 @@ class CollectionService: ObservableObject {
         
         // Parse dateAdded with fallback to a reasonable default date for existing tracks
         let dateAdded: Date
-        if sqlite3_column_type(statement, 19) != SQLITE_NULL {
-            let dateString = String(cString: sqlite3_column_text(statement, 19))
-            if let parsedDate = ISO8601DateFormatter().date(from: dateString) {
+        if sqlite3_column_type(statement, 18) != SQLITE_NULL {
+            let dateString = String(cString: sqlite3_column_text(statement, 18))
+            if let parsedDate = iso8601DateFormatter.date(from: dateString) {
                 dateAdded = parsedDate
             } else {
-                // Use a fallback date instead of current date to avoid showing current time
-                dateAdded = Date().addingTimeInterval(-86400 * 30) // 30 days ago as fallback
+                dateAdded = Date().addingTimeInterval(-86400 * 30)
             }
         } else {
-            // Use a fallback date instead of current date to avoid showing current time
-            dateAdded = Date().addingTimeInterval(-86400 * 30) // 30 days ago as fallback
+            dateAdded = Date().addingTimeInterval(-86400 * 30)
         }
+
+        let waveformStatus = WaveformStatus(rawValue: Int(sqlite3_column_int(statement, 19))) ?? .missing
         
         return Track(
             id: id,
@@ -1391,7 +1043,7 @@ class CollectionService: ObservableObject {
             isUrl: isUrl,
             duration: duration,
             timeMarkers: timeMarkers,
-            waveformData: waveformData,
+            waveformStatus: waveformStatus,
             rating: rating,
             comment: comment,
             generalTags: generalTags,
@@ -1451,81 +1103,6 @@ class CollectionService: ObservableObject {
             }
             
             throw error
-        }
-    }
-    
-    private func parseWaveformData(from jsonString: String) throws -> [Double] {
-        // Handle edge cases first
-        let trimmedString = jsonString.trimmingCharacters(in: .whitespacesAndNewlines)
-        
-        // If empty or just whitespace, return empty array
-        if trimmedString.isEmpty {
-            print("🔧 Empty waveform data, returning empty array")
-            return []
-        }
-        
-        // Check if the data looks like it might be corrupted (contains non-JSON text)
-        if trimmedString.contains("Unknown") || trimmedString.contains(".mp3") || trimmedString.contains("music") {
-             print("🚨 Waveform data appears to be corrupted (contains metadata text)")
-            print("🚨 Corrupted data (first 200 chars): '\(trimmedString.prefix(200))'")
-            // Try to recover by extracting the JSON array substring
-            if let startIdx = trimmedString.firstIndex(of: "["), let endIdx = trimmedString.lastIndex(of: "]"), startIdx < endIdx {
-                let jsonSlice = String(trimmedString[startIdx...endIdx])
-                if let data = jsonSlice.data(using: .utf8), let decoded = try? JSONDecoder().decode([Double].self, from: data) {
-                    print("🔧 Recovered waveform array from corrupted field (length=\(decoded.count))")
-                    return decoded
-                } else {
-                    print("🚨 Failed to recover waveform array from corrupted field")
-                }
-            }
-            // Fall back to empty array to trigger regeneration
-            return []
-        }
-        
-        // Clean up control characters that might be present
-        let cleanedString = trimmedString.filter { char in
-            // Allow printable characters, spaces, and common JSON characters
-            // ASCII values 32-126 are printable characters
-            if let asciiValue = char.asciiValue {
-                return asciiValue >= 32 && asciiValue <= 126
-            }
-            return false
-        }
-        
-        if cleanedString != trimmedString {
-            print("🔧 Cleaned waveform data from '\(trimmedString.prefix(100))' to '\(cleanedString.prefix(100))'")
-        }
-        
-        // If after cleaning we have an empty string, return empty array
-        if cleanedString.isEmpty {
-            print("🔧 Waveform data became empty after cleaning, returning empty array")
-            return []
-        }
-        
-        guard let data = cleanedString.data(using: .utf8) else {
-            print("🚨 Cannot convert cleaned waveform JSON string to UTF-8 data")
-            print("🚨 Original string (first 200 chars): '\(jsonString.prefix(200))'")
-            print("🚨 Cleaned string (first 200 chars): '\(cleanedString.prefix(200))'")
-            throw CollectionError.invalidData
-        }
-        
-        let decoder = JSONDecoder()
-        do {
-            return try decoder.decode([Double].self, from: data)
-        } catch {
-            print("🚨 JSON decode error for waveform data: \(error)")
-            print("🚨 Original JSON string (first 200 chars): '\(jsonString.prefix(200))'")
-            print("🚨 Cleaned JSON string (first 200 chars): '\(cleanedString.prefix(200))'")
-            print("🚨 Data length: \(data.count) bytes")
-            
-            // Try to identify the specific JSON parsing issue
-            if let jsonObject = try? JSONSerialization.jsonObject(with: data) {
-                print("🚨 JSON is valid but not an array: \(type(of: jsonObject))")
-            }
-            
-            // Instead of throwing an error, return empty array for corrupted data
-            print("🔧 Returning empty array for corrupted waveform data")
-            return []
         }
     }
     
@@ -1612,7 +1189,6 @@ class CollectionService: ObservableObject {
     
     // MARK: - Path Resolution
     func resolveTrackPathForWaveform(_ track: Track) -> String {
-        
         // Ensure security access for file operations
         let securityAccess = ensureSecurityAccess()
         defer { if securityAccess { stopSecurityAccess() } }
@@ -1740,7 +1316,7 @@ class CollectionService: ObservableObject {
             isUrl: track.isUrl,
             duration: track.duration,
             timeMarkers: track.timeMarkers,
-            waveformData: track.waveformData,
+            waveformStatus: track.waveformStatus,
             rating: track.rating,
             comment: track.comment,
             generalTags: track.generalTags,
@@ -1797,9 +1373,9 @@ class CollectionService: ObservableObject {
         let wildcardQuery = "%\(lowercaseQuery)%"
         
         let query = """
-            SELECT \(selectTrackColumns) FROM \(tableMusic)
-            WHERE LOWER(title) LIKE ? OR LOWER(artist) LIKE ? OR LOWER(album) LIKE ? OR LOWER(comment) LIKE ?
-        """
+            \(selectTracksFromMusicSQL)
+            WHERE LOWER(\(tableMusic).title) LIKE ? OR LOWER(\(tableMusic).artist) LIKE ? OR LOWER(\(tableMusic).album) LIKE ? OR LOWER(\(tableMusic).comment) LIKE ?
+            """
         
         var statement: OpaquePointer?
         let result = sqlite3_prepare_v2(db, query, -1, &statement, nil)
@@ -1837,6 +1413,23 @@ class CollectionService: ObservableObject {
     func getTracksSortedByDateAddedOldestFirst() -> [Track] {
         return tracks.sorted { $0.dateAdded < $1.dateAdded }
     }
+
+    private func refreshMissingWaveformCount() {
+        let count = tracks.reduce(into: 0) { result, track in
+            if track.needsWaveformAnalysis {
+                result += 1
+            }
+        }
+        if missingWaveformCount != count {
+            missingWaveformCount = count
+            waveformStatus?.missingCount = count
+        }
+    }
+
+    func syncMissingWaveformCount() {
+        refreshMissingWaveformCount()
+        waveformStatus?.missingCount = missingWaveformCount
+    }
     
     // MARK: - Track Updates
     func updateTrackWaveformData(trackId: Int, waveformData: [Double]) async throws {
@@ -1845,90 +1438,30 @@ class CollectionService: ObservableObject {
         return try await withCheckedThrowingContinuation { continuation in
             databaseQueue.async {
                 do {
-                    // Ensure security access for database operations
                     let securityAccess = self.ensureSecurityAccess()
                     defer { if securityAccess { self.stopSecurityAccess() } }
                     
-                    guard let db = self.database else { 
-                        print("[CollectionService] ❌ Database not open")
+                    guard let db = self.database else {
                         continuation.resume(throwing: CollectionError.databaseNotOpen)
                         return
                     }
-                    if self.isReadOnlyMode { 
-                        print("[CollectionService] ❌ Database in read-only mode")
+                    if self.isReadOnlyMode {
                         continuation.resume(throwing: CollectionError.queryFailed(message: "Cannot update waveform in read-only mode."))
                         return
                     }
 
-                    print("[CollectionService] 🔧 Setting journal mode to DELETE")
-                    _ = sqlite3_exec(db, "PRAGMA journal_mode = DELETE", nil, nil, nil)
+                    try self.upsertWaveformBlob(trackId: trackId, bins: waveformData, db: db)
+                    let status: WaveformStatus = waveformData.isEmpty ? .empty : .ready
 
-                    let encoder = JSONEncoder()
-                    let data = try encoder.encode(waveformData)
-                    let json = String(data: data, encoding: .utf8) ?? "[]"
-                    print("[CollectionService] 📝 Encoded waveform data to JSON, length: \(json.count)")
-
-                    let sql = "UPDATE \(self.tableMusic) SET \(self.columnWaveformData) = ? WHERE \(self.columnId) = ?"
-                    print("[CollectionService] 🔍 Executing SQL: \(sql)")
-                    
-                    var statement: OpaquePointer?
-                    let result = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
-                    defer { sqlite3_finalize(statement) }
-                    if result != SQLITE_OK { 
-                        let errorMsg = String(cString: sqlite3_errmsg(db))
-                        print("[CollectionService] ❌ SQL prepare failed: \(errorMsg)")
-                        continuation.resume(throwing: CollectionError.queryFailed(message: errorMsg))
-                        return
-                    }
-                    
-                    print("[CollectionService] 🔗 Binding parameters...")
-                    sqlite3_bind_text(statement, 1, json, -1, self.SQLITE_TRANSIENT)
-                    sqlite3_bind_int(statement, 2, Int32(trackId))
-                    
-                    print("[CollectionService] ▶️ Executing statement...")
-                    let stepResult = sqlite3_step(statement)
-                    if stepResult != SQLITE_DONE {
-                        let errorMsg = String(cString: sqlite3_errmsg(db))
-                        print("[CollectionService] ❌ SQL execution failed: \(errorMsg)")
-                        continuation.resume(throwing: CollectionError.queryFailed(message: errorMsg))
-                        return
-                    }
-                    print("[CollectionService] ✅ SQL execution successful")
-
-                    // Verify what was written by reading back the value
-                    let verifySQL = "SELECT \(self.columnWaveformData) FROM \(self.tableMusic) WHERE \(self.columnId) = ?"
-                    var verifyStmt: OpaquePointer?
-                    if sqlite3_prepare_v2(db, verifySQL, -1, &verifyStmt, nil) == SQLITE_OK {
-                        sqlite3_bind_int(verifyStmt, 1, Int32(trackId))
-                        if sqlite3_step(verifyStmt) == SQLITE_ROW {
-                            if let ptr = sqlite3_column_text(verifyStmt, 0) {
-                                let saved = String(cString: ptr)
-                                print("[CollectionService] 🔎 Read-back waveform JSON length=\(saved.count), prefix='\(saved.prefix(80))'")
-                            } else {
-                                print("[CollectionService] 🔎 Read-back waveform JSON is NULL")
-                            }
-                        } else {
-                            print("[CollectionService] 🔎 Read-back step failed for track \(trackId)")
-                        }
-                        sqlite3_finalize(verifyStmt)
-                    } else {
-                        let err = String(cString: sqlite3_errmsg(db))
-                        print("[CollectionService] 🔎 Read-back prepare failed: \(err)")
-                    }
-
-                    // Update the track in the local array on the main thread
                     Task { @MainActor in
-                        print("[CollectionService] 🔄 Updating tracks array on main thread...")
-                        if let index = self.tracks.firstIndex(where: { $0.id == trackId }) {
-                            // Update track in place using withUpdates method
-                            let updates = ["waveformData": waveformData as Any]
-                            self.tracks[index] = self.tracks[index].withUpdates(updates)
-                            print("[CollectionService] ✅ Successfully updated tracks array for track \(trackId)")
-                            
-                            // Force a UI refresh
-                            self.objectWillChange.send()
-                        } else {
-                            print("[CollectionService] ⚠️ Track \(trackId) not found in tracks array")
+                        if let index = self._tracks.firstIndex(where: { $0.id == trackId }) {
+                            let updated = self._tracks[index].withWaveformStatus(status)
+                            self._tracks[index] = updated
+                            if let id = updated.id {
+                                self.tracksById[id] = updated
+                            }
+                            self.refreshMissingWaveformCount()
+                            self.waveformDidUpdate.send((trackId, waveformData))
                         }
                     }
                     
@@ -1939,6 +1472,88 @@ class CollectionService: ObservableObject {
             }
         }
     }
+
+    /// Loads packed waveform samples for the given track ids. Missing rows are omitted.
+    func loadWaveformBins(ids: [Int]) async -> [Int: [Double]] {
+        let unique = Array(Set(ids.filter { $0 >= 0 }))
+        guard !unique.isEmpty else { return [:] }
+        return await withCheckedContinuation { continuation in
+            databaseQueue.async {
+                continuation.resume(returning: self.fetchWaveformBinsSync(ids: unique))
+            }
+        }
+    }
+
+    private func fetchWaveformBinsSync(ids: [Int]) -> [Int: [Double]] {
+        guard let db = database, !ids.isEmpty else { return [:] }
+        var result: [Int: [Double]] = [:]
+        let chunkSize = 80
+        var start = 0
+        while start < ids.count {
+            let end = min(start + chunkSize, ids.count)
+            let chunk = Array(ids[start..<end])
+            let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+            let sql = "SELECT track_id, bins FROM \(tableWaveforms) WHERE track_id IN (\(placeholders))"
+            var statement: OpaquePointer?
+            if sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK {
+                defer { sqlite3_finalize(statement) }
+                for (index, id) in chunk.enumerated() {
+                    sqlite3_bind_int64(statement, Int32(index + 1), Int64(id))
+                }
+                while sqlite3_step(statement) == SQLITE_ROW {
+                    let trackId = Int(sqlite3_column_int64(statement, 0))
+                    let byteCount = Int(sqlite3_column_bytes(statement, 1))
+                    if byteCount > 0, let ptr = sqlite3_column_blob(statement, 1) {
+                        let data = Data(bytes: ptr, count: byteCount)
+                        result[trackId] = WaveformCodec.decode(data)
+                    } else {
+                        result[trackId] = []
+                    }
+                }
+            }
+            start = end
+        }
+        return result
+    }
+
+    private func upsertWaveformBlob(trackId: Int, bins: [Double], db: OpaquePointer) throws {
+        let blob = WaveformCodec.encode(bins)
+        let sql = """
+            INSERT INTO \(tableWaveforms) (track_id, bins, bin_count, version)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(track_id) DO UPDATE SET
+                bins = excluded.bins,
+                bin_count = excluded.bin_count,
+                version = excluded.version
+            """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw CollectionError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(trackId))
+        let bound = blob.isEmpty ? sqlite3_bind_zeroblob(statement, 2, 0) : blob.withUnsafeBytes { raw in
+            sqlite3_bind_blob(statement, 2, raw.baseAddress, Int32(blob.count), SQLITE_TRANSIENT)
+        }
+        guard bound == SQLITE_OK else {
+            throw CollectionError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
+        }
+        sqlite3_bind_int(statement, 3, Int32(bins.count))
+        sqlite3_bind_int(statement, 4, Int32(WaveformCodec.blobVersion))
+        guard sqlite3_step(statement) == SQLITE_DONE else {
+            throw CollectionError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    private func deleteWaveformRow(trackId: Int, db: OpaquePointer) {
+        var statement: OpaquePointer?
+        let sql = "DELETE FROM \(tableWaveforms) WHERE track_id = ?"
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_int64(statement, 1, Int64(trackId))
+        _ = sqlite3_step(statement)
+    }
+
     func updateTrackRating(trackId: Int, newRating: Int) async throws {
         return try await withCheckedThrowingContinuation { continuation in
             databaseQueue.async {
@@ -1973,7 +1588,7 @@ class CollectionService: ObservableObject {
                     
                     // Bind parameters
                     sqlite3_bind_int(statement, 1, Int32(newRating))
-                    sqlite3_bind_int(statement, 2, Int32(trackId))
+                    sqlite3_bind_int64(statement, 2, Int64(trackId))
                     
                     let stepResult = sqlite3_step(statement)
                     if stepResult != SQLITE_DONE {
@@ -2102,7 +1717,7 @@ class CollectionService: ObservableObject {
                     }
                     
                     // Bind track ID
-                    sqlite3_bind_int(statement, Int32(parameters.count + 1), Int32(trackId))
+                    sqlite3_bind_int64(statement, Int32(parameters.count + 1), Int64(trackId))
                     
                     let stepResult = sqlite3_step(statement)
                     if stepResult != SQLITE_DONE {
@@ -2386,11 +2001,11 @@ class CollectionService: ObservableObject {
                     }
                     // Test: Reload the specific track to see if it's corrupted
                     print("[Tags] Testing track reload after update...")
-                    let testQuery = "SELECT * FROM \(self.tableMusic) WHERE \(self.columnId) = ?"
+                    let testQuery = "\(self.selectTracksFromMusicSQL) WHERE \(self.tableMusic).\(self.columnId) = ?"
                     var testStatement: OpaquePointer?
                     if sqlite3_prepare_v2(db, testQuery, -1, &testStatement, nil) == SQLITE_OK {
                         defer { sqlite3_finalize(testStatement) }
-                        sqlite3_bind_int(testStatement, 1, Int32(trackId))
+                        sqlite3_bind_int64(testStatement, 1, Int64(trackId))
                         if sqlite3_step(testStatement) == SQLITE_ROW {
                             do {
                                 let reloadedTrack = try self.parseTrackFromRow(testStatement)
@@ -2459,7 +2074,7 @@ class CollectionService: ObservableObject {
             throw CollectionError.queryFailed(message: errorMessage)
         }
         
-        sqlite3_bind_int(statement, 1, Int32(trackId))
+        sqlite3_bind_int64(statement, 1, Int64(trackId))
         
         if sqlite3_step(statement) == SQLITE_ROW {
             if sqlite3_column_type(statement, 0) != SQLITE_NULL {
@@ -2552,7 +2167,7 @@ class CollectionService: ObservableObject {
             throw CollectionError.queryFailed(message: errorMessage)
         }
         
-        sqlite3_bind_int(basicStatement, 1, Int32(trackId))
+        sqlite3_bind_int64(basicStatement, 1, Int64(trackId))
         
         guard sqlite3_step(basicStatement) == SQLITE_ROW else {
             throw CollectionError.queryFailed(message: "Track \(trackId) not found")
@@ -2568,8 +2183,7 @@ class CollectionService: ObservableObject {
         let fixSQL = """
             UPDATE \(self.tableMusic) 
             SET \(self.columnGeneralTags) = '[]',
-                \(self.columnTimeMarkers) = '[]',
-                \(self.columnWaveformData) = NULL
+                \(self.columnTimeMarkers) = '[]'
             WHERE \(self.columnId) = ?
         """
         
@@ -2582,12 +2196,13 @@ class CollectionService: ObservableObject {
             throw CollectionError.queryFailed(message: errorMessage)
         }
         
-        sqlite3_bind_int(fixStatement, 1, Int32(trackId))
+        sqlite3_bind_int64(fixStatement, 1, Int64(trackId))
         
         if sqlite3_step(fixStatement) != SQLITE_DONE {
             let errorMessage = String(cString: sqlite3_errmsg(db))
             throw CollectionError.queryFailed(message: errorMessage)
         }
+        deleteWaveformRow(trackId: trackId, db: db)
         
         print("✅ Successfully fixed metadata for track \(trackId)")
         
@@ -2611,7 +2226,7 @@ class CollectionService: ObservableObject {
                     isUrl: self.tracks[index].isUrl,
                     duration: self.tracks[index].duration,
                     timeMarkers: [],
-                    waveformData: nil,
+                    waveformStatus: .missing,
                     rating: self.tracks[index].rating,
                     comment: self.tracks[index].comment,
                     generalTags: [],
@@ -2640,11 +2255,10 @@ class CollectionService: ObservableObject {
                     
                     // Find tracks with problematic metadata
                     let problematicQuery = """
-                        SELECT \(self.columnId), \(self.columnTitle), \(self.columnGeneralTags), \(self.columnTimeMarkers), \(self.columnWaveformData)
+                        SELECT \(self.columnId), \(self.columnTitle), \(self.columnGeneralTags), \(self.columnTimeMarkers)
                         FROM \(self.tableMusic)
                         WHERE (\(self.columnGeneralTags) IS NOT NULL AND \(self.columnGeneralTags) != '[]' AND \(self.columnGeneralTags) != '')
                            OR (\(self.columnTimeMarkers) IS NOT NULL AND \(self.columnTimeMarkers) != '[]' AND \(self.columnTimeMarkers) != '')
-                           OR (\(self.columnWaveformData) IS NOT NULL AND \(self.columnWaveformData) != '[]' AND \(self.columnWaveformData) != '')
                     """
                     
                     var statement: OpaquePointer?
@@ -2685,15 +2299,6 @@ class CollectionService: ObservableObject {
                             }
                         }
                         
-                        // Check waveformData
-                        if sqlite3_column_type(statement, 4) != SQLITE_NULL {
-                            let waveformData = String(cString: sqlite3_column_text(statement, 4))
-                            if waveformData.isEmpty || waveformData.contains(where: { !$0.isASCII || $0.asciiValue ?? 0 < 32 }) {
-                                needsFix = true
-                                fixFields.append("waveformData")
-                            }
-                        }
-                        
                         if needsFix {
                             print("🔧 Auto-fixing track \(trackId) (\(title)) - corrupted fields: \(fixFields)")
                             try self.fixCorruptedTrackMetadataSync(trackId: trackId)
@@ -2722,7 +2327,7 @@ class CollectionService: ObservableObject {
                     
                     print("🔍 Scanning database for corrupted tracks...")
                     
-                    let query = "SELECT \(self.columnId), \(self.columnTitle), \(self.columnArtist), \(self.columnGeneralTags), \(self.columnTimeMarkers), \(self.columnWaveformData) FROM \(self.tableMusic)"
+                    let query = "SELECT \(self.columnId), \(self.columnTitle), \(self.columnArtist), \(self.columnGeneralTags), \(self.columnTimeMarkers) FROM \(self.tableMusic)"
                     var statement: OpaquePointer?
                     
                     let result = sqlite3_prepare_v2(db, query, -1, &statement, nil)
@@ -2737,9 +2342,9 @@ class CollectionService: ObservableObject {
                     var corruptedTracks: [(id: Int, title: String, issues: [String])] = []
                     
                     while sqlite3_step(statement) == SQLITE_ROW {
-                        let id = Int(sqlite3_column_int(statement, 0))
+                        let id = Int(sqlite3_column_int64(statement, 0))
                         let title = String(cString: sqlite3_column_text(statement, 1))
-                        let artist = String(cString: sqlite3_column_text(statement, 2))
+                        let artist = sqlite3_column_text(statement, 2).map { String(cString: $0) } ?? ""
                         var issues: [String] = []
                         
                         // Check generalTags
@@ -2767,20 +2372,6 @@ class CollectionService: ObservableObject {
                                 }
                             } else {
                                 issues.append("Invalid timeMarkers encoding")
-                            }
-                        }
-                        
-                        // Check waveformData
-                        if sqlite3_column_type(statement, 5) != SQLITE_NULL {
-                            let waveformData = String(cString: sqlite3_column_text(statement, 5))
-                            if let data = waveformData.data(using: .utf8) {
-                                do {
-                                    let _ = try JSONDecoder().decode([Double].self, from: data)
-                                } catch {
-                                    issues.append("Corrupted waveformData JSON")
-                                }
-                            } else {
-                                issues.append("Invalid waveformData encoding")
                             }
                         }
                         
@@ -2813,26 +2404,7 @@ class CollectionService: ObservableObject {
                     }
                     
                     print("🔧 Fixing corrupted waveform data for track \(trackId)")
-                    
-                    let sql = "UPDATE \(self.tableMusic) SET \(self.columnWaveformData) = NULL WHERE \(self.columnId) = ?"
-                    var statement: OpaquePointer?
-                    
-                    let result = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
-                    defer { sqlite3_finalize(statement) }
-                    
-                    if result != SQLITE_OK {
-                        let errorMessage = String(cString: sqlite3_errmsg(db))
-                        continuation.resume(throwing: CollectionError.queryFailed(message: errorMessage))
-                        return
-                    }
-                    
-                    sqlite3_bind_int(statement, 1, Int32(trackId))
-                    
-                    if sqlite3_step(statement) != SQLITE_DONE {
-                        let errorMessage = String(cString: sqlite3_errmsg(db))
-                        continuation.resume(throwing: CollectionError.queryFailed(message: errorMessage))
-                        return
-                    }
+                    self.deleteWaveformRow(trackId: trackId, db: db)
                     
                     print("✅ Successfully fixed waveform data for track \(trackId)")
                     
@@ -2856,7 +2428,7 @@ class CollectionService: ObservableObject {
                                 isUrl: self.tracks[index].isUrl,
                                 duration: self.tracks[index].duration,
                                 timeMarkers: self.tracks[index].timeMarkers,
-                                waveformData: nil,
+                                waveformStatus: .missing,
                                 rating: self.tracks[index].rating,
                                 comment: self.tracks[index].comment,
                                 generalTags: self.tracks[index].generalTags,
@@ -2890,19 +2462,7 @@ class CollectionService: ObservableObject {
                     
                     print("🧹 Clearing all waveform data to regenerate with time-based mapping...")
                     
-                    let sql = "UPDATE \(self.tableMusic) SET \(self.columnWaveformData) = NULL"
-                    var statement: OpaquePointer?
-                    
-                    let result = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
-                    defer { sqlite3_finalize(statement) }
-                    
-                    if result != SQLITE_OK {
-                        let errorMessage = String(cString: sqlite3_errmsg(db))
-                        continuation.resume(throwing: CollectionError.queryFailed(message: errorMessage))
-                        return
-                    }
-                    
-                    if sqlite3_step(statement) != SQLITE_DONE {
+                    if sqlite3_exec(db, "DELETE FROM \(self.tableWaveforms)", nil, nil, nil) != SQLITE_OK {
                         let errorMessage = String(cString: sqlite3_errmsg(db))
                         continuation.resume(throwing: CollectionError.queryFailed(message: errorMessage))
                         return
@@ -2931,7 +2491,7 @@ class CollectionService: ObservableObject {
                                 isUrl: self.tracks[i].isUrl,
                                 duration: self.tracks[i].duration,
                                 timeMarkers: self.tracks[i].timeMarkers,
-                                waveformData: nil,
+                                waveformStatus: .missing,
                                 rating: self.tracks[i].rating,
                                 comment: self.tracks[i].comment,
                                 generalTags: self.tracks[i].generalTags,
@@ -3128,7 +2688,7 @@ class CollectionService: ObservableObject {
             isUrl: base.isUrl,
             duration: base.duration,
             timeMarkers: base.timeMarkers,
-            waveformData: base.waveformData,
+            waveformStatus: base.waveformStatus,
             rating: base.rating,
             comment: base.comment,
             generalTags: base.generalTags,
@@ -3371,7 +2931,7 @@ class CollectionService: ObservableObject {
                                 if sqlite3_prepare_v2(db, updateSQL, -1, &updateStatement, nil) == SQLITE_OK {
                                     defer { sqlite3_finalize(updateStatement) }
                                     sqlite3_bind_text(updateStatement, 1, jsonString, -1, self.SQLITE_TRANSIENT)
-                                    sqlite3_bind_int(updateStatement, 2, Int32(trackId))
+                                    sqlite3_bind_int64(updateStatement, 2, Int64(trackId))
                                     
                                     if sqlite3_step(updateStatement) == SQLITE_DONE {
                                         print("🔧 [CollectionService] Fixed tags for track \(trackId): '\(tagsData)' -> '\(jsonString)'")
@@ -3408,7 +2968,7 @@ class CollectionService: ObservableObject {
         // Bind parameters
         sqlite3_bind_text(stmt, 1, newTitle, -1, self.SQLITE_TRANSIENT)
         sqlite3_bind_text(stmt, 2, newPath, -1, self.SQLITE_TRANSIENT)
-        sqlite3_bind_int(stmt, 3, Int32(trackId))
+        sqlite3_bind_int64(stmt, 3, Int64(trackId))
         
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             let err = String(cString: sqlite3_errmsg(db))
@@ -3476,7 +3036,7 @@ class CollectionService: ObservableObject {
                                 defer { sqlite3_finalize(deleteStatement) }
                                 
                                 if deleteResult == SQLITE_OK {
-                                    sqlite3_bind_int(deleteStatement, 1, Int32(idToRemove))
+                                    sqlite3_bind_int64(deleteStatement, 1, Int64(idToRemove))
                                     
                                     if sqlite3_step(deleteStatement) == SQLITE_DONE {
                                         print("🧹 Removed duplicate track ID: \(idToRemove)")
@@ -3530,7 +3090,7 @@ class CollectionService: ObservableObject {
                     }
                     defer { sqlite3_finalize(statement) }
                     
-                    sqlite3_bind_int(statement, 1, Int32(trackId))
+                    sqlite3_bind_int64(statement, 1, Int64(trackId))
                     
                     guard sqlite3_step(statement) == SQLITE_ROW else {
                         continuation.resume(throwing: CollectionError.queryFailed(message: "Track not found with ID: \(trackId)"))
@@ -3564,7 +3124,7 @@ class CollectionService: ObservableObject {
                         isUrl: isUrl,
                         duration: Int(sqlite3_column_int(statement, 13)), // columnDuration
                         timeMarkers: [], // We'll keep existing markers
-                        waveformData: nil, // Will be cleared
+                        waveformStatus: .missing, // Will be cleared
                         rating: Int(sqlite3_column_int(statement, 16)), // columnRating
                         comment: sqlite3_column_type(statement, 17) != SQLITE_NULL ? String(cString: sqlite3_column_text(statement, 17)) : "", // columnComment
                         generalTags: [], // We'll keep existing tags
@@ -3599,8 +3159,7 @@ class CollectionService: ObservableObject {
                             \(self.columnTrackNumber) = ?,
                             \(self.columnDiscNumber) = ?,
                             \(self.columnBpm) = ?,
-                            \(self.columnDuration) = ?,
-                            \(self.columnWaveformData) = NULL
+                            \(self.columnDuration) = ?
                         WHERE \(self.columnId) = ?
                     """
                     
@@ -3639,13 +3198,14 @@ class CollectionService: ObservableObject {
                     // 11 duration
                     sqlite3_bind_int(updateStatement, 11, Int32(durationMs))
                     // 12 trackId
-                    sqlite3_bind_int(updateStatement, 12, Int32(trackId))
+                    sqlite3_bind_int64(updateStatement, 12, Int64(trackId))
                     
                     guard sqlite3_step(updateStatement) == SQLITE_DONE else {
                         let errorMessage = String(cString: sqlite3_errmsg(db))
                         continuation.resume(throwing: CollectionError.queryFailed(message: errorMessage))
                         return
                     }
+                    self.deleteWaveformRow(trackId: trackId, db: db)
                     
                     print("✅ [CollectionService] Refreshed track data for ID \(trackId): duration=\(durationMs)ms")
                     
@@ -3676,7 +3236,7 @@ class CollectionService: ObservableObject {
                     isUrl: self.tracks[index].isUrl,
                     duration: self.tracks[index].duration, // Will be updated when tracks reload
                     timeMarkers: self.tracks[index].timeMarkers,
-                    waveformData: nil, // Clear waveform data to show "Analyzing..."
+                    waveformStatus: .missing, // Clear waveform data to show "Analyzing..."
                     rating: self.tracks[index].rating,
                     comment: self.tracks[index].comment,
                     generalTags: self.tracks[index].generalTags,
@@ -3837,7 +3397,7 @@ class CollectionService: ObservableObject {
                         defer { sqlite3_finalize(memberStatement) }
                         
                         sqlite3_bind_text(memberStatement, 1, group.id, -1, self.SQLITE_TRANSIENT)
-                        sqlite3_bind_int(memberStatement, 2, Int32(trackId))
+                        sqlite3_bind_int64(memberStatement, 2, Int64(trackId))
                         
                         if sqlite3_step(memberStatement) != SQLITE_DONE {
                             sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
@@ -3964,7 +3524,7 @@ class CollectionService: ObservableObject {
         }
         defer { sqlite3_finalize(statement) }
         
-        sqlite3_bind_int(statement, 1, Int32(trackId))
+        sqlite3_bind_int64(statement, 1, Int64(trackId))
         
         var groupsToProcess: [(id: String, mainTrackId: Int, memberCount: Int)] = []
         while sqlite3_step(statement) == SQLITE_ROW {
@@ -4185,7 +3745,7 @@ class CollectionService: ObservableObject {
         }
     }
     
-    /// Sets `waveformData` to NULL for all tracks in a standalone DB file (minimizes backup size).
+    /// Drops waveform samples from a standalone DB file (minimizes backup size).
     private func stripWaveformColumnInDatabaseFile(at path: String) throws {
         var db: OpaquePointer?
         let clean = path.replacingOccurrences(of: "\\", with: "/")
@@ -4193,10 +3753,16 @@ class CollectionService: ObservableObject {
             throw CollectionError.backupOperationFailed(reason: "Could not open backup to strip waveforms.")
         }
         defer { sqlite3_close(handle) }
-        let sql = "UPDATE \(tableMusic) SET \(columnWaveformData) = NULL"
-        if sqlite3_exec(handle, sql, nil, nil, nil) != SQLITE_OK {
-            let err = String(cString: sqlite3_errmsg(handle))
-            throw CollectionError.backupOperationFailed(reason: "Strip waveforms failed: \(err)")
+        guard sqlite3_exec(handle, "DELETE FROM \(tableWaveforms)", nil, nil, nil) == SQLITE_OK else {
+            throw CollectionError.backupOperationFailed(reason: String(cString: sqlite3_errmsg(handle)))
+        }
+        let columns = try CollectionUpgrade(db: handle, rootPath: nil).columns(tableMusic)
+        if columns.contains(columnWaveformData) {
+            let sql = "UPDATE \(tableMusic) SET \(columnWaveformData) = NULL"
+            if sqlite3_exec(handle, sql, nil, nil, nil) != SQLITE_OK {
+                let err = String(cString: sqlite3_errmsg(handle))
+                throw CollectionError.backupOperationFailed(reason: "Strip waveforms failed: \(err)")
+            }
         }
     }
     
@@ -4215,10 +3781,20 @@ class CollectionService: ObservableObject {
         }
     }
     
-    private func exportWaveformPayloadsByPathFromLiveDatabase() throws -> [String: String] {
+    private struct WaveformBackupPayload {
+        let bins: Data
+        let binCount: Int
+        let version: Int
+    }
+
+    private func exportWaveformPayloadsByPathFromLiveDatabase() throws -> [String: WaveformBackupPayload] {
         guard let db = database else { throw CollectionError.databaseNotOpen }
-        var result: [String: String] = [:]
-        let sql = "SELECT \(columnPath), \(columnWaveformData) FROM \(tableMusic) WHERE \(columnWaveformData) IS NOT NULL AND length(\(columnWaveformData)) > 2"
+        var result: [String: WaveformBackupPayload] = [:]
+        let sql = """
+            SELECT m.\(columnPath), w.bins, w.bin_count, w.version
+            FROM \(tableWaveforms) w
+            JOIN \(tableMusic) m ON m.\(columnId) = w.track_id
+            """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw CollectionError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
@@ -4227,17 +3803,23 @@ class CollectionService: ObservableObject {
         while sqlite3_step(stmt) == SQLITE_ROW {
             guard let pathPtr = sqlite3_column_text(stmt, 0) else { continue }
             let path = String(cString: pathPtr)
-            if sqlite3_column_type(stmt, 1) == SQLITE_NULL { continue }
-            guard let wfPtr = sqlite3_column_text(stmt, 1) else { continue }
-            let json = String(cString: wfPtr)
-            if !json.isEmpty {
-                result[path] = json
+            let byteCount = Int(sqlite3_column_bytes(stmt, 1))
+            let data: Data
+            if byteCount > 0, let ptr = sqlite3_column_blob(stmt, 1) {
+                data = Data(bytes: ptr, count: byteCount)
+            } else {
+                data = Data()
             }
+            result[path] = WaveformBackupPayload(
+                bins: data,
+                binCount: Int(sqlite3_column_int(stmt, 2)),
+                version: Int(sqlite3_column_int(stmt, 3))
+            )
         }
         return result
     }
     
-    private func applyWaveformPayloads(_ payloads: [String: String], toDatabaseAt path: String) throws {
+    private func applyWaveformPayloads(_ payloads: [String: WaveformBackupPayload], toDatabaseAt path: String) throws {
         guard !payloads.isEmpty else { return }
         var db: OpaquePointer?
         let clean = path.replacingOccurrences(of: "\\", with: "/")
@@ -4245,21 +3827,40 @@ class CollectionService: ObservableObject {
             throw CollectionError.backupOperationFailed(reason: "Could not open restored copy for waveform merge.")
         }
         defer { sqlite3_close(handle) }
-        let sql = "UPDATE \(tableMusic) SET \(columnWaveformData) = ? WHERE \(columnPath) = ?"
+        guard sqlite3_exec(handle, CollectionUpgrade.waveformsSQL, nil, nil, nil) == SQLITE_OK else {
+            throw CollectionError.backupOperationFailed(reason: String(cString: sqlite3_errmsg(handle)))
+        }
+        let sql = """
+            INSERT INTO \(tableWaveforms) (track_id, bins, bin_count, version)
+            SELECT \(columnId), ?, ?, ? FROM \(tableMusic) WHERE \(columnPath) = ?
+            ON CONFLICT(track_id) DO UPDATE SET
+                bins = excluded.bins,
+                bin_count = excluded.bin_count,
+                version = excluded.version
+            """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw CollectionError.backupOperationFailed(reason: String(cString: sqlite3_errmsg(handle)))
         }
         defer { sqlite3_finalize(stmt) }
-        for (pathKey, json) in payloads {
+        for (pathKey, payload) in payloads {
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
-            sqlite3_bind_text(stmt, 1, json, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 2, pathKey, -1, SQLITE_TRANSIENT)
-            _ = sqlite3_step(stmt)
+            let bound = payload.bins.isEmpty ? sqlite3_bind_zeroblob(stmt, 1, 0) : payload.bins.withUnsafeBytes { raw in
+                sqlite3_bind_blob(stmt, 1, raw.baseAddress, Int32(payload.bins.count), SQLITE_TRANSIENT)
+            }
+            guard bound == SQLITE_OK else {
+                throw CollectionError.backupOperationFailed(reason: String(cString: sqlite3_errmsg(handle)))
+            }
+            sqlite3_bind_int(stmt, 2, Int32(payload.binCount))
+            sqlite3_bind_int(stmt, 3, Int32(payload.version))
+            sqlite3_bind_text(stmt, 4, pathKey, -1, SQLITE_TRANSIENT)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw CollectionError.backupOperationFailed(reason: String(cString: sqlite3_errmsg(handle)))
+            }
         }
     }
-    
+
     /// Replaces the live database with the selected backup; copies current waveforms into the backup copy by track path when possible.
     func restoreFromBackup(backupFileURL: URL) async throws {
         let definition = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<CollectionDefinition, Error>) in
@@ -4279,7 +3880,7 @@ class CollectionService: ObservableObject {
         guard FileManager.default.fileExists(atPath: backupFileURL.path) else {
             throw CollectionError.backupOperationFailed(reason: "Backup file not found.")
         }
-        let waveformPayloads = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[String: String], Error>) in
+        let waveformPayloads = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<[String: WaveformBackupPayload], Error>) in
             databaseQueue.async {
                 do {
                     let map = try self.exportWaveformPayloadsByPathFromLiveDatabase()

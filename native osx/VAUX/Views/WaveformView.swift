@@ -1,11 +1,227 @@
 import SwiftUI
+import Combine
 
 // MARK: - Waveform Service Holder
 
+final class WaveformStatusModel: ObservableObject {
+    @Published var missingCount = 0
+    @Published var analyzingCount = 0
+}
+
+final class TrackWaveformSlot: ObservableObject {
+    @Published var data: [Double]?
+}
+
+final class WaveformDataStore {
+    private var slots: [Int: TrackWaveformSlot] = [:]
+    /// Rows enqueued because they became visible; always served before bulk prewarm loads.
+    private var priorityIds: Set<Int> = []
+    /// Bulk prewarm loads, processed in small chunks so scrolling stays responsive.
+    private var queuedIds: Set<Int> = []
+    private var resolvedIds: Set<Int> = []
+    private var flushTask: Task<Void, Never>?
+    private static let chunkSize = 400
+    private static let bulkChunkPauseNanos: UInt64 = 8_000_000
+    weak var collectionService: CollectionService?
+
+    func slot(for id: Int, loadIfNeeded: Bool = true) -> TrackWaveformSlot {
+        if let existing = slots[id] {
+            if loadIfNeeded { enqueueLoad(id) }
+            return existing
+        }
+        let slot = TrackWaveformSlot()
+        slots[id] = slot
+        if loadIfNeeded {
+            enqueueLoad(id)
+        }
+        return slot
+    }
+
+    /// Schedules background loads for the given ids so rows are populated before
+    /// they scroll into view. Loads requested via `slot(for:)` (visible rows)
+    /// keep priority over this bulk queue.
+    func prewarm(ids: [Int]) {
+        guard collectionService != nil else { return }
+        var pending: Set<Int> = []
+        for id in ids where id >= 0 && !resolvedIds.contains(id) && !priorityIds.contains(id) {
+            pending.insert(id)
+        }
+        guard !pending.isEmpty else { return }
+        queuedIds.formUnion(pending)
+        scheduleFlush()
+    }
+
+    func apply(trackId: Int, data: [Double]?) {
+        resolvedIds.insert(trackId)
+        queuedIds.remove(trackId)
+        priorityIds.remove(trackId)
+        if let existing = slots[trackId] {
+            existing.data = data
+        } else {
+            let slot = TrackWaveformSlot()
+            slot.data = data
+            slots[trackId] = slot
+        }
+    }
+
+    func invalidate(trackId: Int) {
+        resolvedIds.remove(trackId)
+        priorityIds.remove(trackId)
+        queuedIds.remove(trackId)
+        slots[trackId]?.data = nil
+    }
+
+    func invalidateAll() {
+        flushTask?.cancel()
+        flushTask = nil
+        resolvedIds.removeAll()
+        priorityIds.removeAll()
+        queuedIds.removeAll()
+        for slot in slots.values {
+            slot.data = nil
+        }
+    }
+
+    private func enqueueLoad(_ id: Int) {
+        guard id >= 0, collectionService != nil, !resolvedIds.contains(id), !priorityIds.contains(id) else { return }
+        queuedIds.remove(id)
+        priorityIds.insert(id)
+        scheduleFlush()
+    }
+
+    private func scheduleFlush() {
+        guard flushTask == nil else { return }
+        flushTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 16_000_000)
+            guard !Task.isCancelled else { return }
+            self.flushTask = nil
+            await self.flush()
+        }
+    }
+
+    @MainActor
+    private func flush() async {
+        while !Task.isCancelled {
+            guard let collectionService else { return }
+
+            // Serve visible rows first.
+            let priority = Array(priorityIds.prefix(Self.chunkSize))
+            if !priority.isEmpty {
+                for id in priority {
+                    priorityIds.remove(id)
+                    resolvedIds.insert(id)
+                }
+                let loaded = await collectionService.loadWaveformBins(ids: priority)
+                for id in priority {
+                    if let bins = loaded[id] {
+                        apply(trackId: id, data: bins)
+                    }
+                }
+                continue
+            }
+
+            // Then drain the bulk prewarm queue in chunks, yielding between
+            // chunks so the main thread (scrolling, playback) stays responsive.
+            let chunk = Array(queuedIds.prefix(Self.chunkSize))
+            for id in chunk {
+                queuedIds.remove(id)
+                resolvedIds.insert(id)
+            }
+            guard !chunk.isEmpty else { return }
+            let loaded = await collectionService.loadWaveformBins(ids: chunk)
+            for id in chunk {
+                if let bins = loaded[id] {
+                    apply(trackId: id, data: bins)
+                }
+            }
+            try? await Task.sleep(nanoseconds: Self.bulkChunkPauseNanos)
+        }
+    }
+}
+
 class WaveformServiceHolder: ObservableObject {
     @Published var service: WaveformProcessingService?
+    let status = WaveformStatusModel()
+    let waveformStore = WaveformDataStore()
+    private var waveformCancellable: AnyCancellable?
+
+    var analyzingCount: Int {
+        status.analyzingCount
+    }
+
     func ensure(collectionService: CollectionService) {
-        if service == nil { service = WaveformProcessingService(collectionService: collectionService) }
+        waveformStore.collectionService = collectionService
+        guard service == nil else { return }
+        collectionService.waveformStatus = status
+        service = WaveformProcessingService(collectionService: collectionService, status: status)
+        collectionService.syncMissingWaveformCount()
+        service?.enqueueAllMissing()
+        waveformCancellable = collectionService.waveformDidUpdate
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] update in
+                self?.waveformStore.apply(trackId: update.trackId, data: update.bins)
+            }
+    }
+}
+
+struct WaveformAnalysisStatusBadge: View {
+    let count: Int
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+            Text("analysing")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(.secondary)
+            Text("\(count)")
+                .font(.system(size: 13, weight: .semibold, design: .rounded).monospacedDigit())
+                .foregroundColor(.primary)
+            Text(count == 1 ? "track" : "tracks")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Analysing tracks")
+        .accessibilityValue("\(count) remaining")
+    }
+}
+
+struct WaveformAnalysisOverlay: View {
+    let collectionService: CollectionService
+    let waveformServiceHolder: WaveformServiceHolder
+
+    var body: some View {
+        WaveformAnalysisOverlayBadge(status: waveformServiceHolder.status)
+            .onAppear {
+                waveformServiceHolder.ensure(collectionService: collectionService)
+            }
+    }
+}
+
+private struct WaveformAnalysisOverlayBadge: View {
+    @ObservedObject var status: WaveformStatusModel
+
+    var body: some View {
+        let missingCount = status.missingCount
+        VStack {
+            Spacer()
+            HStack {
+                Spacer()
+                if missingCount > 0 {
+                    WaveformAnalysisStatusBadge(count: missingCount)
+                        .padding(.trailing, 16)
+                        .padding(.bottom, 16)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: missingCount)
+        .allowsHitTesting(false)
     }
 }
 
@@ -108,8 +324,6 @@ struct WaveformView: View {
                         context.draw(text, at: textPoint, anchor: .leading)
                     }
                 }
-
-
             }
             .contentShape(Rectangle()) // Make the entire area tappable
             .gesture(
@@ -194,6 +408,7 @@ struct WaveformView: View {
 /// Play/pause + waveform for a track row. `Equatable` so SwiftUI skips redundant redraws when only other rows' playback state changes.
 private struct WaveformListCell: View, Equatable {
     let track: Track
+    let waveformData: [Double]
     let playbackProgress: Double
     let isPlayingThisTrack: Bool
     let highDetailWaveform: Bool
@@ -201,7 +416,7 @@ private struct WaveformListCell: View, Equatable {
 
     static func == (lhs: WaveformListCell, rhs: WaveformListCell) -> Bool {
         guard lhs.track.id == rhs.track.id else { return false }
-        guard lhs.track.waveformPointCount == rhs.track.waveformPointCount else { return false }
+        guard lhs.waveformData.count == rhs.waveformData.count else { return false }
         guard lhs.track.timeMarkers.count == rhs.track.timeMarkers.count else { return false }
         guard lhs.isPlayingThisTrack == rhs.isPlayingThisTrack else { return false }
         guard lhs.highDetailWaveform == rhs.highDetailWaveform else { return false }
@@ -222,7 +437,7 @@ private struct WaveformListCell: View, Equatable {
 
             WaveformView(
                 highDetail: highDetailWaveform,
-                waveformData: track.waveformData ?? [],
+                waveformData: waveformData,
                 progress: playbackProgress,
                 markers: track.timeMarkers,
                 durationMs: track.duration,
@@ -292,8 +507,9 @@ struct WaveformColumn: View {
     let isPlayingThisTrack: Bool
     let highDetailWaveform: Bool
     let audioService: AudioService
-    @ObservedObject var waveformServiceHolder: WaveformServiceHolder
-    @ObservedObject var collectionService: CollectionService
+    let waveformServiceHolder: WaveformServiceHolder
+    let collectionService: CollectionService
+    @ObservedObject var slot: TrackWaveformSlot
 
     /// Compute at the table level (single `AudioService` observation) and pass into each row so cells do not subscribe to timer-driven playback updates.
     static func playbackParameters(track: Track, audioService: AudioService) -> (progress: Double, isPlayingThisTrack: Bool, highDetailWaveform: Bool) {
@@ -307,80 +523,72 @@ struct WaveformColumn: View {
         let highDetailWaveform = isPlayingThisTrack
         return (progress, isPlayingThisTrack, highDetailWaveform)
     }
-    
+
+    private var resolvedWaveformData: [Double]? {
+        slot.data
+    }
+
     var body: some View {
-        Group {
-            if track.waveformData?.isEmpty == false {
-                WaveformListCell(
-                    track: track,
-                    playbackProgress: playbackProgress,
-                    isPlayingThisTrack: isPlayingThisTrack,
-                    highDetailWaveform: highDetailWaveform,
-                    audioService: audioService
-                )
-                .equatable()
+        columnBodyContent()
+    }
+
+    @ViewBuilder
+    private func columnBodyContent() -> some View {
+        if let data = resolvedWaveformData, !data.isEmpty {
+            WaveformListCell(
+                track: track,
+                waveformData: data,
+                playbackProgress: playbackProgress,
+                isPlayingThisTrack: isPlayingThisTrack,
+                highDetailWaveform: highDetailWaveform,
+                audioService: audioService
+            )
+            .equatable()
+        } else if track.waveformStatus == .empty || resolvedWaveformData?.isEmpty == true {
+            if emptyWaveformFileExists() {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Analyzing…")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .onAppear {
+                    waveformServiceHolder.ensure(collectionService: collectionService)
+                    waveformServiceHolder.service?.analyzeIfMissing(track)
+                }
             } else {
-                // Check if this track is currently being analyzed
-                let isCurrentlyAnalyzing = waveformServiceHolder.service?.analyzingTrackIds.contains(track.id ?? -1) ?? false
-                
-                if isCurrentlyAnalyzing {
-                    // Track is currently being analyzed - show progress
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.small)
-                        Text("Analyzing…")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                } else {
-                    // Check if this track has empty waveform data (indicating missing file)
-                    // Note: Empty waveform data could also indicate corrupted data that needs regeneration
-                    if let waveformData = track.waveformData, waveformData.isEmpty {
-                        // For empty waveform data, we need to check if the file actually exists
-                        // If the file exists, it means the waveform data is corrupted and needs regeneration
-                        // If the file doesn't exist, then it's truly missing
-                        let resolvedPath = collectionService.resolveTrackPathForWaveform(track)
-                        let url = URL(fileURLWithPath: resolvedPath)
-                        let fileExists = FileManager.default.fileExists(atPath: url.path)
-                        
-                        if fileExists {
-                            // File exists but waveform is empty/corrupted - trigger analysis
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text("Analyzing…")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                            .onAppear {
-                                print("[TrackListView] Waveform cell appeared for track \(track.id ?? -1): \(track.title) (regenerating corrupted waveform; fileExists=\(fileExists))")
-                                waveformServiceHolder.ensure(collectionService: collectionService)
-                                waveformServiceHolder.service?.analyzeIfMissing(track)
-                            }
-                        } else {
-                            // File truly missing
-                            HStack(spacing: 6) {
-                                Image(systemName: "exclamationmark.triangle")
-                                    .foregroundColor(.orange)
-                                Text("File missing")
-                                    .font(.caption)
-                                    .foregroundColor(.orange)
-                            }
-                        }
-                    } else {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text("Analyzing…")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                        .onAppear {
-                            print("[TrackListView] Waveform cell appeared for track \(track.id ?? -1): \(track.title) (no waveform present)")
-                            waveformServiceHolder.ensure(collectionService: collectionService)
-                            waveformServiceHolder.service?.analyzeIfMissing(track)
-                        }
-                    }
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundColor(.orange)
+                    Text("File missing")
+                        .font(.caption)
+                        .foregroundColor(.orange)
                 }
             }
+        } else if track.waveformStatus == .ready {
+            // The waveform exists (status `.ready`) but the slot is still being
+            // populated from the database after the row appeared. Render a
+            // quiet placeholder instead of an "Analyzing…" spinner so fast
+            // scrolling does not flash the label on every newly visible row.
+            Color.clear
+        } else {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Analyzing…")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
         }
+    }
+
+    /// Cheap existence check only. Do not call `resolveTrackPathForWaveform` from
+    /// the view body — that can recursively search the library on the main thread.
+    private func emptyWaveformFileExists() -> Bool {
+        let path = track.path
+        if path.hasPrefix("/") {
+            return FileManager.default.fileExists(atPath: path)
+        }
+        return true
     }
 }
 

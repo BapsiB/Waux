@@ -91,8 +91,8 @@ struct TrackTable: View {
     @FocusState var isTableFocused: Bool
     @ObservedObject var audioService: AudioService
     @ObservedObject var metadataManager: TrackMetadataManager
-    @ObservedObject var waveformServiceHolder: WaveformServiceHolder
-    @ObservedObject var collectionService: CollectionService
+    let waveformServiceHolder: WaveformServiceHolder
+    let collectionService: CollectionService
     @ObservedObject var trackGroupService: TrackGroupService
     let onKeyPressBackspace: () -> Void
     let onKeyPressSpace: () -> Void
@@ -187,6 +187,10 @@ struct TrackTable: View {
     @ViewBuilder
     private func waveformTableCell(for displayItem: TrackDisplayItem) -> some View {
         let p = WaveformColumn.playbackParameters(track: displayItem.track, audioService: audioService)
+        let slot = waveformServiceHolder.waveformStore.slot(
+            for: displayItem.track.id ?? -1,
+            loadIfNeeded: displayItem.track.waveformStatus == .ready
+        )
         WaveformColumn(
             track: displayItem.track,
             playbackProgress: p.progress,
@@ -194,9 +198,10 @@ struct TrackTable: View {
             highDetailWaveform: p.highDetailWaveform,
             audioService: audioService,
             waveformServiceHolder: waveformServiceHolder,
-            collectionService: collectionService
+            collectionService: collectionService,
+            slot: slot
         )
-        .id("waveform-\(displayItem.track.id ?? -1)-\(displayItem.track.waveformPointCount)")
+        .id("waveform-\(displayItem.track.id ?? -1)")
         .help(tooltipForDisplayItem(displayItem))
         .background(backgroundForDisplayItem(displayItem))
     }
@@ -755,7 +760,10 @@ struct TrackTable: View {
 
 struct TrackListView: View {
     @ObservedObject var collectionService: CollectionService
-    @ObservedObject var audioService: AudioService
+    /// Not observed on purpose: this body never reads playback state, and observing it
+    /// would re-evaluate the whole view (including `filteredTrackIds`) on every playback
+    /// progress tick. `TrackTable` holds its own `@ObservedObject` reference for the UI.
+    let audioService: AudioService
     let tracksFilter: [Track]? // If provided, only show these tracks; otherwise show all tracks
     @ObservedObject var searchService: SearchService
     @ObservedObject var playlistService: PlaylistService
@@ -766,13 +774,14 @@ struct TrackListView: View {
     let onNavigateToPlaylist: ((Playlist) -> Void)?
     @Binding var isImportingNewFolder: Bool
     let initialLoadComplete: Bool
-    @StateObject private var waveformServiceHolder = WaveformServiceHolder()
+    @EnvironmentObject var waveformServiceHolder: WaveformServiceHolder
     @StateObject private var metadataManager: TrackMetadataManager
     @ObservedObject var trackGroupService: TrackGroupService
     @StateObject private var trackDisplayService: TrackDisplayService
     @State private var sortOrder = [KeyPathComparator(\TrackDisplayItem.track.title)]
     @State private var selectedDisplayItems = Set<TrackDisplayItem.ID>()
     @State private var displayItems: [TrackDisplayItem] = []
+    @State private var lastFilteredTrackIds: [Int] = []
     @State private var showingRatingError = false
     @State private var ratingErrorMessage = ""
     private static let defaultVisibleTrackColumns: Set<TrackColumn> = [.waveformData, .title, .artist, .album, .duration, .rating, .generalTags, .type, .dateAdded]
@@ -828,19 +837,56 @@ struct TrackListView: View {
         let filteredTracks = searchService.filterTracks(baseTracks)
         return filteredTracks
     }
+
+    /// IDs only so waveform payload updates do not Equatable-compare thousands of `Track` values.
+    private var filteredTrackIds: [Int] {
+        let baseTracks = tracksFilter ?? metadataManager.tracks
+        if searchService.searchText.isEmpty {
+            return baseTracks.compactMap(\.id)
+        }
+        return searchService.filterTracks(baseTracks).compactMap(\.id)
+    }
     
     var filteredDisplayItems: [TrackDisplayItem] {
-        let tracks = filteredTracks
-        let displayItems = trackDisplayService.convertTracksToDisplayItems(tracks)
-        let searchFilteredItems = searchService.filterDisplayItems(displayItems)
+        buildDisplayItems(from: filteredTracks)
+    }
+
+    private func buildDisplayItems(from tracks: [Track]) -> [TrackDisplayItem] {
+        let converted = trackDisplayService.convertTracksToDisplayItems(tracks)
+        let searchFilteredItems = searchService.filterDisplayItems(converted)
         let sortedItems = sortGroupAware(searchFilteredItems, using: sortOrder)
         return trackDisplayService.filterCollapsedGroups(sortedItems)
     }
     
-    private func updateDisplayItems() {
-        displayItems = filteredDisplayItems
+    private func updateDisplayItems(trackIds: [Int]? = nil) {
+        let tracks: [Track]
+        let ids: [Int]
+        if let trackIds {
+            tracks = collectionService.tracks(ids: trackIds)
+            ids = trackIds
+        } else {
+            tracks = filteredTracks
+            ids = filteredTrackIds
+        }
+        displayItems = buildDisplayItems(from: tracks)
+        lastFilteredTrackIds = ids
+        // Warm the waveform cache for every analyzed track in the list before
+        // its row scrolls into view (bulk-loaded in chunks by the store).
+        waveformServiceHolder.waveformStore.prewarm(
+            ids: tracks.filter { $0.waveformStatus == .ready }.compactMap(\.id)
+        )
     }
-    
+
+    /// Prefer cached rows when the ID list is unchanged so waveform/playback
+    /// redraws do not regroup. When the filter changes, compute immediately so
+    /// the table does not paint one frame of the previous playlist.
+    private func resolvedDisplayItems(trackIds: [Int]) -> [TrackDisplayItem] {
+        if trackIds == lastFilteredTrackIds {
+            return displayItems
+        }
+        return filteredDisplayItems
+    }
+
     /// Group-aware sorting that keeps group members together
     private func sortGroupAware(_ items: [TrackDisplayItem], using sortOrder: [KeyPathComparator<TrackDisplayItem>]) -> [TrackDisplayItem] {
         // Group items by their group association
@@ -964,10 +1010,14 @@ struct TrackListView: View {
     }
     
     var body: some View {
-        
+        // Compute once per body evaluation; `resolvedDisplayItems` and the
+        // `onChange` below would otherwise each run the (potentially full)
+        // search filter over the library.
+        let trackIds = filteredTrackIds
+        let items = resolvedDisplayItems(trackIds: trackIds)
         VStack {
             TrackTable(
-                displayItems: displayItems,
+                displayItems: items,
                 selectedTracks: $selectedDisplayItems,
                 sortOrder: $sortOrder,
                 visibleColumns: $visibleColumns,
@@ -995,7 +1045,7 @@ struct TrackListView: View {
         .background(
             TableSelectionHandler(
                 selectedDisplayItems: $selectedDisplayItems,
-                displayItems: displayItems,
+                displayItems: items,
                 onRowDoubleClick: { track in
                     print("Double-clicked track: \(track.title)")
                     print("Track path: \(track.path)")
@@ -1083,9 +1133,14 @@ struct TrackListView: View {
                 saveVisibleColumns()
             }
         }
-        .onChange(of: filteredTracks) { _ in
-            // Update display items when tracks change
-            updateDisplayItems()
+        .onChange(of: trackIds) { newIds in
+            if newIds == lastFilteredTrackIds {
+                return
+            }
+            // Use the published IDs, not `tracksFilter` on this view value.
+            // SwiftUI can fire this closure from a stale struct that still
+            // has the previous filter (the full library), which rebuilt 7k rows.
+            updateDisplayItems(trackIds: newIds)
             
             // Preserve selection for display items that still exist
             let newDisplayItemIds: Set<String> = Set(displayItems.map { $0.id })
@@ -1406,12 +1461,16 @@ struct TrackListView: View {
     
     private func removeSelectedTracksFromPlaylist(tracks: [Track]) {
         guard let playlistId = loadedPlaylistId else { return }
-        var seenPaths = Set<String>()
-        let uniqueTracks = tracks.filter { seenPaths.insert($0.path).inserted }
+        var seenIds = Set<Int>()
+        let uniqueTracks = tracks.filter { track in
+            guard let id = track.id else { return false }
+            return seenIds.insert(id).inserted
+        }
         Task {
             do {
                 for track in uniqueTracks {
-                    try await playlistService.removeTrackFromPlaylist(playlistId: playlistId, absoluteTrackPath: track.path)
+                    guard let trackId = track.id else { continue }
+                    try await playlistService.removeTrackFromPlaylist(playlistId: playlistId, trackId: trackId)
                 }
                 await MainActor.run {
                     selectedDisplayItems.removeAll()
@@ -1444,6 +1503,7 @@ struct TrackListView: View {
                 }
                 
                 await collectionService.removeTracksFromMemory(trackIds: deletedIds)
+                playlistService.removeDeletedTrackIdsFromPlaylists(deletedIds)
                 
                 // Clear selection and tracks to delete
                 await MainActor.run {
@@ -1497,12 +1557,13 @@ struct TrackListView: View {
                         isUrl: track.isUrl,
                         duration: track.duration,
                         timeMarkers: track.timeMarkers,
-                        waveformData: nil, // Clear waveform data to trigger analysis
+                        waveformStatus: .missing,
                         rating: track.rating,
                         comment: track.comment,
                         generalTags: track.generalTags,
                         dateAdded: track.dateAdded
                     )
+                    waveformServiceHolder.waveformStore.invalidate(trackId: trackId)
                     waveformServiceHolder.service?.analyzeIfMissing(refreshedTrack)
                     print("🔄 Triggered waveform analysis for refreshed track: \(track.title)")
                 }
@@ -1541,8 +1602,8 @@ struct TrackListView: View {
             }
             if let onNavigateToPlaylist {
                 let selectedItems = displayItems.filter { selectedDisplayItems.contains($0.id) }
-                let paths = selectedItems.map(\.track.path)
-                let playlistsWithSelection = playlistService.playlistsContainingAllTracks(absoluteTrackPaths: paths)
+                let ids = selectedItems.compactMap(\.track.id)
+                let playlistsWithSelection = playlistService.playlistsContainingAllTracks(trackIds: ids)
                 Menu("Open in Playlist") {
                     if playlistsWithSelection.isEmpty {
                         Button("No playlists") {}
@@ -2002,6 +2063,7 @@ struct TableWidthObserver: NSViewRepresentable {
         playlistService: PlaylistService(),
         trackGroupService: trackGroupService
     )
+    .environmentObject(WaveformServiceHolder())
 }
 
 
