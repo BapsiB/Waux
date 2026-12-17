@@ -10,6 +10,9 @@ class WaveformProcessingService: ObservableObject {
     private var pendingIds: [Int] = []
     private var pendingIdSet = Set<Int>()
     private var trackById: [Int: Track] = [:]
+    /// `collectionGeneration` each queued track was read from; its result is dropped if the
+    /// collection changed before it was written.
+    private var generationById: [Int: Int] = [:]
     private var isPumpRunning = false
     private var isShuttingDown = false
     private var analyzingTrackIds = Set<Int>()
@@ -64,12 +67,14 @@ class WaveformProcessingService: ObservableObject {
     }
 
     private func enqueue(tracks: [Track]) {
+        let generation = collectionService.collectionGeneration
         processingQueue.async { [weak self] in
             guard let self, !self.isShuttingDown else { return }
             var added = 0
             for track in tracks {
                 guard let id = track.id else { continue }
                 self.trackById[id] = track
+                self.generationById[id] = generation
                 if self.pendingIdSet.insert(id).inserted {
                     self.pendingIds.append(id)
                     added += 1
@@ -103,6 +108,7 @@ class WaveformProcessingService: ObservableObject {
 
         let id = pendingIds.removeFirst()
         pendingIdSet.remove(id)
+        let generation = generationById.removeValue(forKey: id)
         guard let track = trackById.removeValue(forKey: id) else {
             print("[Waveform] Track \(id) no longer in collection, skipping")
             processingQueue.async { [weak self] in self?.processNextLocked() }
@@ -119,7 +125,7 @@ class WaveformProcessingService: ObservableObject {
         print("[Waveform] Track path: \(track.path)")
         print("[Waveform] Track duration: \(track.duration) ms")
         markAnalyzing(id)
-        process(track: track)
+        process(track: track, generation: generation)
         unmarkAnalyzing(id)
         processingQueue.async { [weak self] in self?.processNextLocked() }
     }
@@ -167,7 +173,7 @@ class WaveformProcessingService: ObservableObject {
         }
     }
 
-    private func process(track: Track) {
+    private func process(track: Track, generation: Int?) {
         let trackId = track.id ?? -1
         print("[Waveform] Processing track \(trackId): \(track.title)")
         print("[Waveform] Remaining in queue: \(pendingIds.count)")
@@ -186,7 +192,7 @@ class WaveformProcessingService: ObservableObject {
             // We'll store an empty waveform data to indicate the file is missing
             if let id = track.id {
                 print("[Waveform] 🏷️ Marking track \(id) as having missing file")
-                saveWaveformSync(trackId: id, waveformData: [], successLog: "Marked track \(id) as having missing file")
+                saveWaveformSync(trackId: id, waveformData: [], generation: generation, successLog: "Marked track \(id) as having missing file")
             }
             return 
         }
@@ -197,7 +203,7 @@ class WaveformProcessingService: ObservableObject {
             let data = try generateWaveform(fromFileAt: url, targetBins: WaveformCodec.binCount)
             
             if !data.isEmpty, let id = track.id {
-                saveWaveformSync(trackId: id, waveformData: data, successLog: "Successfully saved waveform data for track \(id)")
+                saveWaveformSync(trackId: id, waveformData: data, generation: generation, successLog: "Successfully saved waveform data for track \(id)")
             } else {
                 print("[Waveform] ⚠️ Generated waveform data is empty for track \(trackId)")
             }
@@ -206,12 +212,12 @@ class WaveformProcessingService: ObservableObject {
         }
     }
 
-    private func saveWaveformSync(trackId: Int, waveformData: [Double], successLog: String) {
+    private func saveWaveformSync(trackId: Int, waveformData: [Double], generation: Int?, successLog: String) {
         let semaphore = DispatchSemaphore(value: 0)
         Task {
             defer { semaphore.signal() }
             do {
-                try await self.collectionService.updateTrackWaveformData(trackId: trackId, waveformData: waveformData)
+                try await self.collectionService.updateTrackWaveformData(trackId: trackId, waveformData: waveformData, generation: generation)
                 print("[Waveform] ✅ \(successLog)")
             } catch {
                 print("[Waveform] ❌ Failed to save waveform for track \(trackId): \(error)")

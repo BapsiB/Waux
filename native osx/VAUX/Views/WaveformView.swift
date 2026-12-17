@@ -8,85 +8,252 @@ final class WaveformStatusModel: ObservableObject {
     @Published var analyzingCount = 0
 }
 
-final class TrackWaveformSlot: ObservableObject {
-    @Published var data: [Double]?
+/// Whether a track marked "no waveform" (`.empty`) still has its file, as last checked off
+/// the main thread. Cells read this instead of probing the filesystem while drawing.
+enum WaveformFileStatus {
+    case present
+    case missing
 }
 
-final class WaveformDataStore {
-    private var slots: [Int: TrackWaveformSlot] = [:]
-    /// Rows enqueued because they became visible; always served before bulk prewarm loads.
-    private var priorityIds: Set<Int> = []
-    /// Bulk prewarm loads, processed in small chunks so scrolling stays responsive.
-    private var queuedIds: Set<Int> = []
-    private var resolvedIds: Set<Int> = []
-    private var flushTask: Task<Void, Never>?
-    private static let chunkSize = 400
-    private static let bulkChunkPauseNanos: UInt64 = 8_000_000
-    weak var collectionService: CollectionService?
+/// One track's decoded waveform, observed by that track's waveform cell.
+final class TrackWaveformSlot: ObservableObject {
+    let trackId: Int
+    @Published fileprivate(set) var data: [Double]?
+    /// `nil` until `WaveformDataStore.requestFileStatus` has checked the file.
+    @Published fileprivate(set) var fileStatus: WaveformFileStatus?
+    fileprivate var isLoadPending = false
+    fileprivate var didLoad = false
+    /// A cell has asked for this slot (prefetched slots have not, until their row appears).
+    fileprivate var wasShown = false
+    fileprivate var lastUse: UInt64 = 0
 
+    init(trackId: Int) {
+        self.trackId = trackId
+    }
+}
+
+/// Decoded waveforms for the rows on screen plus a small look-ahead, under a fixed budget.
+///
+/// - A slot lives while a cell holds it (the store keeps it weakly), plus in a bounded
+///   most-recently-used set (`retainedSlotLimit`). Everything else is dropped and reloaded
+///   from the database (`loadWaveformBins`) when its row comes back.
+/// - Rows that appear queue a load; their neighbours in the current row order
+///   (`setRowOrder`) are prefetched after them.
+/// - Results are tied to `CollectionService.collectionGeneration`: when the collection changes,
+///   every slot is cleared and in-flight loads or analysis results for the old one are ignored.
+final class WaveformDataStore {
+    /// Slots kept after their row leaves the screen, most recently used first. 256 samples
+    /// (2 KiB) each, so about 1 MiB at most, whatever the library size.
+    static let retainedSlotLimit = 500
+    /// Neighbouring rows prefetched around a row that appears.
+    static let prefetchBehind = 20
+    static let prefetchAhead = 40
+    private static let chunkSize = 80
+
+    /// Live slots, held weakly: a cell's `@ObservedObject` keeps its own alive.
+    private let liveSlots = NSMapTable<NSNumber, TrackWaveformSlot>(keyOptions: .strongMemory, valueOptions: .weakMemory)
+    /// Strong references to recently used slots (the look-ahead and recently scrolled-past rows).
+    private var retained: [Int: TrackWaveformSlot] = [:]
+    private var useClock: UInt64 = 0
+
+    /// Rows on screen waiting for their samples; served before prefetches.
+    private var priorityIds: [Int] = []
+    private var prefetchIds: [Int] = []
+    /// Rows that appeared since the last flush; their neighbours get prefetched.
+    private var prefetchCenters: [Int] = []
+    private var flushTask: Task<Void, Never>?
+
+    /// Current row order (track ids) of the visible table, for prefetching.
+    private var rowOrder: [Int] = []
+    private var rowPosition: [Int: Int] = [:]
+
+    /// File checks for `.empty` tracks, by track id (with the path that was checked).
+    private var fileStatusCache: [Int: (path: String, status: WaveformFileStatus)] = [:]
+    private var fileChecksInFlight: Set<Int> = []
+    private static let fileCheckQueue = DispatchQueue(label: "waveform.file-status", qos: .utility)
+
+    private var generation = 0
+    weak var collectionService: CollectionService? {
+        didSet { syncGeneration() }
+    }
+    /// Loads samples for track ids. Defaults to the collection database.
+    var loader: (([Int]) async -> [Int: [Double]])?
+
+    // MARK: Cells
+
+    /// The waveform status a cell should show: the collection's live value, which analysis
+    /// results update in place, so a row built before its waveform arrived still finds it.
+    func currentStatus(of track: Track) -> WaveformStatus {
+        guard let id = track.id, let live = collectionService?.track(id: id) else { return track.waveformStatus }
+        return live.waveformStatus
+    }
+
+    /// The slot for a row's waveform cell. Queues a load when the row has a stored waveform
+    /// that is not in memory.
     func slot(for id: Int, loadIfNeeded: Bool = true) -> TrackWaveformSlot {
-        if let existing = slots[id] {
-            if loadIfNeeded { enqueueLoad(id) }
-            return existing
+        syncGeneration()
+        let slot: TrackWaveformSlot
+        if let existing = liveSlots.object(forKey: NSNumber(value: id)) {
+            slot = existing
+        } else {
+            slot = TrackWaveformSlot(trackId: id)
+            liveSlots.setObject(slot, forKey: NSNumber(value: id))
+            if let cached = fileStatusCache[id] {
+                slot.fileStatus = cached.status
+            }
         }
-        let slot = TrackWaveformSlot()
-        slots[id] = slot
-        if loadIfNeeded {
-            enqueueLoad(id)
+        if !slot.wasShown {
+            // First time on screen (new, or prefetched earlier): extend the look-ahead from here.
+            slot.wasShown = true
+            prefetchCenters.append(id)
+            scheduleFlush()
+        }
+        touch(slot)
+        if loadIfNeeded, id >= 0, slot.data == nil, !slot.didLoad, !slot.isLoadPending {
+            slot.isLoadPending = true
+            priorityIds.append(id)
+            scheduleFlush()
         }
         return slot
     }
 
-    /// Schedules background loads for the given ids so rows are populated before
-    /// they scroll into view. Loads requested via `slot(for:)` (visible rows)
-    /// keep priority over this bulk queue.
-    func prewarm(ids: [Int]) {
-        guard collectionService != nil else { return }
-        var pending: Set<Int> = []
-        for id in ids where id >= 0 && !resolvedIds.contains(id) && !priorityIds.contains(id) {
-            pending.insert(id)
+    /// Checks off the main thread whether an `.empty` track's file exists; the answer lands in
+    /// the slot (and a small cache) so drawing never touches the filesystem.
+    func requestFileStatus(for slot: TrackWaveformSlot, path: String) {
+        guard slot.fileStatus == nil else { return }
+        let id = slot.trackId
+        if let cached = fileStatusCache[id], cached.path == path {
+            slot.fileStatus = cached.status
+            return
         }
-        guard !pending.isEmpty else { return }
-        queuedIds.formUnion(pending)
-        scheduleFlush()
+        guard path.hasPrefix("/") else {
+            // Relative paths are resolved by the analyser; treat them as present (as before).
+            slot.fileStatus = .present
+            return
+        }
+        guard fileChecksInFlight.insert(id).inserted else { return }
+        let generation = self.generation
+        Self.fileCheckQueue.async { [weak self] in
+            let status: WaveformFileStatus = FileManager.default.fileExists(atPath: path) ? .present : .missing
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.fileChecksInFlight.remove(id)
+                guard generation == self.generation else { return }
+                self.fileStatusCache[id] = (path, status)
+                self.liveSlots.object(forKey: NSNumber(value: id))?.fileStatus = status
+            }
+        }
     }
 
-    func apply(trackId: Int, data: [Double]?) {
-        resolvedIds.insert(trackId)
-        queuedIds.remove(trackId)
-        priorityIds.remove(trackId)
-        if let existing = slots[trackId] {
-            existing.data = data
-        } else {
-            let slot = TrackWaveformSlot()
-            slot.data = data
-            slots[trackId] = slot
+    /// Row order of the table on screen, used to prefetch neighbours of rows that appear.
+    func setRowOrder(_ ids: [Int]) {
+        guard ids != rowOrder else { return }
+        rowOrder = ids
+        var positions: [Int: Int] = [:]
+        positions.reserveCapacity(ids.count)
+        for (position, id) in ids.enumerated() {
+            positions[id] = position
+        }
+        rowPosition = positions
+    }
+
+    // MARK: Results
+
+    /// A finished analysis. Only a slot that is in memory (its row on screen or recently
+    /// used) is updated; others are read from the database when their row appears.
+    func apply(trackId: Int, data: [Double]?, generation: Int) {
+        syncGeneration()
+        guard generation == self.generation,
+              let slot = liveSlots.object(forKey: NSNumber(value: trackId)) else { return }
+        slot.isLoadPending = false
+        slot.didLoad = true
+        slot.data = data
+        if data?.isEmpty == false {
+            slot.fileStatus = nil
+            fileStatusCache.removeValue(forKey: trackId)
         }
     }
 
     func invalidate(trackId: Int) {
-        resolvedIds.remove(trackId)
-        priorityIds.remove(trackId)
-        queuedIds.remove(trackId)
-        slots[trackId]?.data = nil
+        fileStatusCache.removeValue(forKey: trackId)
+        guard let slot = liveSlots.object(forKey: NSNumber(value: trackId)) else { return }
+        slot.data = nil
+        slot.fileStatus = nil
+        slot.didLoad = false
+        slot.isLoadPending = false
     }
 
     func invalidateAll() {
         flushTask?.cancel()
         flushTask = nil
-        resolvedIds.removeAll()
         priorityIds.removeAll()
-        queuedIds.removeAll()
-        for slot in slots.values {
-            slot.data = nil
+        prefetchIds.removeAll()
+        prefetchCenters.removeAll()
+        retained.removeAll()
+        fileStatusCache.removeAll()
+        if let slots = liveSlots.objectEnumerator() {
+            for case let slot as TrackWaveformSlot in slots {
+                slot.data = nil
+                slot.fileStatus = nil
+                slot.didLoad = false
+                slot.isLoadPending = false
+            }
         }
     }
 
-    private func enqueueLoad(_ id: Int) {
-        guard id >= 0, collectionService != nil, !resolvedIds.contains(id), !priorityIds.contains(id) else { return }
-        queuedIds.remove(id)
-        priorityIds.insert(id)
-        scheduleFlush()
+    // MARK: Internals
+
+    /// Forgets everything once the open collection changes: track ids of the old one mean
+    /// nothing in the new one. Can run while a cell is being built, so it publishes nothing
+    /// now: old slots are simply never handed out again, and are cleared on the next turn.
+    private func syncGeneration() {
+        let current = collectionService?.collectionGeneration ?? generation
+        guard current != generation else { return }
+        generation = current
+        var stale: [TrackWaveformSlot] = []
+        if let slots = liveSlots.objectEnumerator() {
+            for case let slot as TrackWaveformSlot in slots {
+                stale.append(slot)
+            }
+        }
+        flushTask?.cancel()
+        flushTask = nil
+        liveSlots.removeAllObjects()
+        retained.removeAll()
+        priorityIds.removeAll()
+        prefetchIds.removeAll()
+        prefetchCenters.removeAll()
+        fileStatusCache.removeAll()
+        rowOrder = []
+        rowPosition = [:]
+        if !stale.isEmpty {
+            DispatchQueue.main.async {
+                for slot in stale {
+                    slot.data = nil
+                    slot.fileStatus = nil
+                }
+            }
+        }
+    }
+
+    private func touch(_ slot: TrackWaveformSlot) {
+        useClock &+= 1
+        slot.lastUse = useClock
+        retained[slot.trackId] = slot
+        if retained.count > Self.retainedSlotLimit + Self.retainedSlotLimit / 4 {
+            trimRetained()
+        }
+    }
+
+    /// Drops the least recently used slots beyond the budget. A slot a cell still shows
+    /// stays alive through that cell.
+    private func trimRetained() {
+        let excess = retained.count - Self.retainedSlotLimit
+        guard excess > 0 else { return }
+        let oldest = retained.values.sorted { $0.lastUse < $1.lastUse }.prefix(excess)
+        for slot in oldest {
+            retained.removeValue(forKey: slot.trackId)
+        }
     }
 
     private func scheduleFlush() {
@@ -94,47 +261,84 @@ final class WaveformDataStore {
         flushTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 16_000_000)
             guard !Task.isCancelled else { return }
-            self.flushTask = nil
             await self.flush()
+            // A cancelled flush must not clear the task that replaced it.
+            guard !Task.isCancelled else { return }
+            self.flushTask = nil
+            if !self.priorityIds.isEmpty || !self.prefetchIds.isEmpty || !self.prefetchCenters.isEmpty {
+                self.scheduleFlush()
+            }
+        }
+    }
+
+    /// Queues the neighbours of rows that appeared, if their waveform is stored but not in memory.
+    private func expandPrefetchCenters() {
+        guard !prefetchCenters.isEmpty else { return }
+        let centers = prefetchCenters
+        prefetchCenters.removeAll()
+        guard !rowOrder.isEmpty else { return }
+        var seen = Set<Int>()
+        for center in centers {
+            guard let position = rowPosition[center] else { continue }
+            let lower = max(0, position - Self.prefetchBehind)
+            let upper = min(rowOrder.count - 1, position + Self.prefetchAhead)
+            guard lower <= upper else { continue }
+            for neighbour in rowOrder[lower...upper] where neighbour >= 0 && seen.insert(neighbour).inserted {
+                if let slot = liveSlots.object(forKey: NSNumber(value: neighbour)) {
+                    touch(slot)
+                    continue
+                }
+                if let collectionService, collectionService.track(id: neighbour)?.waveformStatus != .ready {
+                    continue
+                }
+                let slot = TrackWaveformSlot(trackId: neighbour)
+                slot.isLoadPending = true
+                liveSlots.setObject(slot, forKey: NSNumber(value: neighbour))
+                touch(slot)
+                prefetchIds.append(neighbour)
+            }
         }
     }
 
     @MainActor
     private func flush() async {
         while !Task.isCancelled {
-            guard let collectionService else { return }
-
-            // Serve visible rows first.
-            let priority = Array(priorityIds.prefix(Self.chunkSize))
-            if !priority.isEmpty {
-                for id in priority {
-                    priorityIds.remove(id)
-                    resolvedIds.insert(id)
-                }
-                let loaded = await collectionService.loadWaveformBins(ids: priority)
-                for id in priority {
-                    if let bins = loaded[id] {
-                        apply(trackId: id, data: bins)
-                    }
-                }
-                continue
+            expandPrefetchCenters()
+            // Rows on screen first, then the look-ahead.
+            let batch: [Int]
+            if !priorityIds.isEmpty {
+                batch = Array(priorityIds.prefix(Self.chunkSize))
+                priorityIds.removeFirst(batch.count)
+            } else if !prefetchIds.isEmpty {
+                batch = Array(prefetchIds.prefix(Self.chunkSize))
+                prefetchIds.removeFirst(batch.count)
+            } else {
+                return
             }
-
-            // Then drain the bulk prewarm queue in chunks, yielding between
-            // chunks so the main thread (scrolling, playback) stays responsive.
-            let chunk = Array(queuedIds.prefix(Self.chunkSize))
-            for id in chunk {
-                queuedIds.remove(id)
-                resolvedIds.insert(id)
+            // Skip slots that were dropped (row gone, not retained) before their load started.
+            let wanted = batch.filter { liveSlots.object(forKey: NSNumber(value: $0)) != nil }
+            guard !wanted.isEmpty else { continue }
+            let requestGeneration = generation
+            let loaded: [Int: [Double]]
+            if let loader {
+                loaded = await loader(wanted)
+            } else if let collectionService {
+                loaded = await collectionService.loadWaveformBins(ids: wanted)
+            } else {
+                return
             }
-            guard !chunk.isEmpty else { return }
-            let loaded = await collectionService.loadWaveformBins(ids: chunk)
-            for id in chunk {
+            // `invalidateAll()` (waveforms cleared or regenerated) cancels this loop: drop what it loaded.
+            guard !Task.isCancelled else { return }
+            syncGeneration()
+            guard requestGeneration == generation else { return }
+            for id in wanted {
+                guard let slot = liveSlots.object(forKey: NSNumber(value: id)) else { continue }
+                slot.isLoadPending = false
+                slot.didLoad = true
                 if let bins = loaded[id] {
-                    apply(trackId: id, data: bins)
+                    slot.data = bins
                 }
             }
-            try? await Task.sleep(nanoseconds: Self.bulkChunkPauseNanos)
         }
     }
 }
@@ -159,7 +363,7 @@ class WaveformServiceHolder: ObservableObject {
         waveformCancellable = collectionService.waveformDidUpdate
             .receive(on: DispatchQueue.main)
             .sink { [weak self] update in
-                self?.waveformStore.apply(trackId: update.trackId, data: update.bins)
+                self?.waveformStore.apply(trackId: update.trackId, data: update.bins, generation: update.generation)
             }
     }
 }
@@ -503,29 +707,36 @@ private struct WaveformListCell: View, Equatable {
 
 struct WaveformColumn: View {
     let track: Track
-    let playbackProgress: Double
-    let isPlayingThisTrack: Bool
-    let highDetailWaveform: Bool
+    /// Live status (see `WaveformDataStore.currentStatus(of:)`), not the row's snapshot.
+    let waveformStatus: WaveformStatus
     let audioService: AudioService
     let waveformServiceHolder: WaveformServiceHolder
     let collectionService: CollectionService
     @ObservedObject var slot: TrackWaveformSlot
+    /// This row's own playback state: changes only while this track is the current one, so a
+    /// playback tick re-renders the playing row's cell and no other.
+    @ObservedObject var playback: TrackPlaybackState
 
-    /// Compute at the table level (single `AudioService` observation) and pass into each row so cells do not subscribe to timer-driven playback updates.
-    static func playbackParameters(track: Track, audioService: AudioService) -> (progress: Double, isPlayingThisTrack: Bool, highDetailWaveform: Bool) {
-        guard let tid = track.id, let currentId = audioService.currentTrack?.id, tid == currentId else {
-            return (0, false, false)
-        }
-        let progress = audioService.duration > 0
-            ? min(1.0, max(0.0, audioService.currentTime / audioService.duration))
-            : 0.0
-        let isPlayingThisTrack = audioService.isPlaying
-        let highDetailWaveform = isPlayingThisTrack
-        return (progress, isPlayingThisTrack, highDetailWaveform)
-    }
-
-    private var resolvedWaveformData: [Double]? {
-        slot.data
+    /// The cell for a table row. Tables call this from their column builders; nothing here
+    /// observes `AudioService` or the playback clock.
+    static func make(
+        track: Track,
+        audioService: AudioService,
+        waveformServiceHolder: WaveformServiceHolder,
+        collectionService: CollectionService
+    ) -> WaveformColumn {
+        let store = waveformServiceHolder.waveformStore
+        let id = track.id ?? -1
+        let status = store.currentStatus(of: track)
+        return WaveformColumn(
+            track: track,
+            waveformStatus: status,
+            audioService: audioService,
+            waveformServiceHolder: waveformServiceHolder,
+            collectionService: collectionService,
+            slot: store.slot(for: id, loadIfNeeded: status == .ready),
+            playback: audioService.playbackState(for: id)
+        )
     }
 
     var body: some View {
@@ -534,18 +745,21 @@ struct WaveformColumn: View {
 
     @ViewBuilder
     private func columnBodyContent() -> some View {
-        if let data = resolvedWaveformData, !data.isEmpty {
+        if let data = slot.data, !data.isEmpty {
             WaveformListCell(
                 track: track,
                 waveformData: data,
-                playbackProgress: playbackProgress,
-                isPlayingThisTrack: isPlayingThisTrack,
-                highDetailWaveform: highDetailWaveform,
+                playbackProgress: playback.progress,
+                isPlayingThisTrack: playback.isPlaying,
+                highDetailWaveform: playback.isPlaying,
                 audioService: audioService
             )
             .equatable()
-        } else if track.waveformStatus == .empty || resolvedWaveformData?.isEmpty == true {
-            if emptyWaveformFileExists() {
+        } else if waveformStatus == .empty || slot.data?.isEmpty == true {
+            // No waveform because the analyser could not read the file. Whether the file is
+            // back is checked off the main thread (cached in the slot), never while drawing.
+            switch slot.fileStatus {
+            case .present:
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
                     Text("Analyzing…")
@@ -556,7 +770,7 @@ struct WaveformColumn: View {
                     waveformServiceHolder.ensure(collectionService: collectionService)
                     waveformServiceHolder.service?.analyzeIfMissing(track)
                 }
-            } else {
+            case .missing:
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle")
                         .foregroundColor(.orange)
@@ -564,8 +778,13 @@ struct WaveformColumn: View {
                         .font(.caption)
                         .foregroundColor(.orange)
                 }
+            case nil:
+                Color.clear
+                    .onAppear {
+                        waveformServiceHolder.waveformStore.requestFileStatus(for: slot, path: track.path)
+                    }
             }
-        } else if track.waveformStatus == .ready {
+        } else if waveformStatus == .ready {
             // The waveform exists (status `.ready`) but the slot is still being
             // populated from the database after the row appeared. Render a
             // quiet placeholder instead of an "Analyzing…" spinner so fast
@@ -580,16 +799,4 @@ struct WaveformColumn: View {
             }
         }
     }
-
-    /// Cheap existence check only. Do not call `resolveTrackPathForWaveform` from
-    /// the view body — that can recursively search the library on the main thread.
-    private func emptyWaveformFileExists() -> Bool {
-        let path = track.path
-        if path.hasPrefix("/") {
-            return FileManager.default.fileExists(atPath: path)
-        }
-        return true
-    }
 }
-
-

@@ -3,7 +3,9 @@ import AppKit
 
 struct FolderHierarchyView: View {
     @ObservedObject var collectionService: CollectionService
-    @ObservedObject var audioService: AudioService
+    /// Not observed: this view only calls it from actions, and observing it re-sorted the
+    /// tree and rebuilt the visible rows on every playback change.
+    let audioService: AudioService
     @ObservedObject var folderManager: FolderHierarchyManager
     @ObservedObject var searchService: SearchService
     @ObservedObject var playlistService: PlaylistService

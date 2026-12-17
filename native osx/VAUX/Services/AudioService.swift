@@ -6,16 +6,70 @@ import AppKit
 import MediaPlayer
 #endif
 
+/// Playback position, published apart from `AudioService`.
+///
+/// The position changes about ten times a second while playing. Only views that show it
+/// (the transport slider) observe this object; observing `AudioService` itself no longer
+/// re-renders on every tick.
+final class PlaybackClock: ObservableObject {
+    @Published fileprivate(set) var currentTime: TimeInterval = 0
+    @Published fileprivate(set) var duration: TimeInterval = 0
+
+    /// 0...1, or 0 while the duration is unknown.
+    var progress: Double {
+        duration > 0 ? min(1.0, max(0.0, currentTime / duration)) : 0.0
+    }
+}
+
+/// Playback state of one track as its table row shows it.
+///
+/// Rows get theirs from `AudioService.playbackState(for:)`. Only the current track's object
+/// changes on a tick, so only that row's waveform cell re-renders.
+final class TrackPlaybackState: ObservableObject {
+    let trackId: Int
+    /// 0...1 within the track; 0 unless this is the current track.
+    @Published fileprivate(set) var progress: Double = 0
+    /// This is the current track and it is playing.
+    @Published fileprivate(set) var isPlaying = false
+
+    fileprivate init(trackId: Int) {
+        self.trackId = trackId
+    }
+}
+
 class AudioService: NSObject, ObservableObject {
-    @Published var currentTrack: Track?
-    @Published var isPlaying: Bool = false
-    @Published var currentTime: TimeInterval = 0
-    @Published var duration: TimeInterval = 0
+    @Published var currentTrack: Track? {
+        didSet { syncCurrentRowState() }
+    }
+    @Published var isPlaying: Bool = false {
+        didSet { syncCurrentRowState() }
+    }
+    /// Playback position; observe `clock` (not this service) to follow it.
+    let clock = PlaybackClock()
+    var currentTime: TimeInterval {
+        get { clock.currentTime }
+        set {
+            clock.currentTime = newValue
+            syncCurrentRowProgress()
+        }
+    }
+    var duration: TimeInterval {
+        get { clock.duration }
+        set {
+            clock.duration = newValue
+            syncCurrentRowProgress()
+        }
+    }
     @Published var volume: Float = 0.8
     @Published var isLoading: Bool = false
     @Published var errorMessage: String?
     
     private var audioPlayer: AVAudioPlayer?
+
+    /// Live per-row states, held weakly: the row's view keeps its own alive.
+    private let rowStates = NSMapTable<NSNumber, TrackPlaybackState>(keyOptions: .strongMemory, valueOptions: .weakMemory)
+    /// The row state `syncCurrentRowState()` last marked as current.
+    private weak var currentRowState: TrackPlaybackState?
     private var timer: Timer?
     private var cancellables = Set<AnyCancellable>()
     private let preferenceService = PreferenceService.shared
@@ -108,6 +162,53 @@ class AudioService: NSObject, ObservableObject {
         #endif
     }
     
+    // MARK: - Per-row playback state
+
+    /// The playback state a row shows for `trackId`. The same object is returned while any view
+    /// holds it; a row for any track other than the current one never changes.
+    func playbackState(for trackId: Int) -> TrackPlaybackState {
+        let key = NSNumber(value: trackId)
+        if let existing = rowStates.object(forKey: key) {
+            return existing
+        }
+        let state = TrackPlaybackState(trackId: trackId)
+        if let currentId = currentTrack?.id, currentId == trackId {
+            state.isPlaying = isPlaying
+            state.progress = clock.progress
+            currentRowState = state
+        }
+        rowStates.setObject(state, forKey: key)
+        return state
+    }
+
+    /// Moves the "current" mark to the current track's row after a track change or play/pause.
+    private func syncCurrentRowState() {
+        let currentId = currentTrack?.id
+        if let previous = currentRowState, previous.trackId != currentId {
+            if previous.isPlaying { previous.isPlaying = false }
+            if previous.progress != 0 { previous.progress = 0 }
+            currentRowState = nil
+        }
+        guard let currentId else { return }
+        guard let state = currentRowState ?? rowStates.object(forKey: NSNumber(value: currentId)) else { return }
+        currentRowState = state
+        if state.isPlaying != isPlaying { state.isPlaying = isPlaying }
+        updateProgress(of: state)
+    }
+
+    /// Per tick: only the current row's state (if that row is on screen) changes.
+    private func syncCurrentRowProgress() {
+        guard let state = currentRowState else { return }
+        updateProgress(of: state)
+    }
+
+    private func updateProgress(of state: TrackPlaybackState) {
+        let progress = clock.progress
+        if abs(state.progress - progress) >= 0.0001 || (progress == 0 && state.progress != 0) {
+            state.progress = progress
+        }
+    }
+
     private func loadVolumeFromPreferences() {
         volume = preferenceService.volume
     }

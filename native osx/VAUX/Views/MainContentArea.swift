@@ -4,7 +4,9 @@ struct MainContentArea: View {
     @ObservedObject var collectionService: CollectionService
     @ObservedObject var playlistService: PlaylistService
     @ObservedObject var trackGroupService: TrackGroupService
-    @ObservedObject var audioService: AudioService
+    /// Not observed: only the player slot in the header follows it (`PlayerHeaderSlot`), so
+    /// play/pause and track changes do not rebuild the track list or the folder tree.
+    let audioService: AudioService
     let playlistTracks: [Track]
     let isLoadingFolderTracks: Bool
     @Binding var showingFolderPicker: Bool
@@ -231,9 +233,7 @@ struct MainContentArea: View {
             Spacer()
             
             // Audio player controls (only show when track is loaded)
-            if audioService.currentTrack != nil {
-                CompactAudioPlayerView(audioService: audioService, collectionService: collectionService)
-            }
+            PlayerHeaderSlot(audioService: audioService, collectionService: collectionService)
             
             Spacer()
             
@@ -244,5 +244,18 @@ struct MainContentArea: View {
         .padding(.vertical, 12)
         .background(Color(.controlBackgroundColor))
         .frame(height: 60)
+    }
+}
+
+/// The header's player, shown once a track is loaded. Observes `AudioService` so its parent
+/// does not have to.
+private struct PlayerHeaderSlot: View {
+    @ObservedObject var audioService: AudioService
+    let collectionService: CollectionService
+
+    var body: some View {
+        if audioService.currentTrack != nil {
+            CompactAudioPlayerView(audioService: audioService, collectionService: collectionService)
+        }
     }
 }

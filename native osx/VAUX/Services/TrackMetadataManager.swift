@@ -10,6 +10,8 @@ class TrackMetadataManager: ObservableObject {
     @Published private(set) var isUpdating = false
     private var _tracks: [Track] = []
     private var tracksById: [Int: Track] = [:]
+    /// Position of each track in `_tracks` (single-track patches without a scan).
+    private var trackIndexById: [Int: Int] = [:]
     private(set) var tracks: [Track] {
         get { _tracks }
         set {
@@ -53,7 +55,8 @@ class TrackMetadataManager: ObservableObject {
         collectionService.waveformDidUpdate
             .receive(on: DispatchQueue.main)
             .sink { [weak self] update in
-                self?.patchTrackWaveform(trackId: update.trackId, bins: update.bins)
+                guard let self, update.generation == self.collectionService.collectionGeneration else { return }
+                self.patchTrackWaveform(trackId: update.trackId, bins: update.bins)
             }
             .store(in: &cancellables)
     }
@@ -255,7 +258,7 @@ class TrackMetadataManager: ObservableObject {
 
     /// Apply a completed waveform without publishing the full track list (avoids table rebuilds).
     private func patchTrackWaveform(trackId: Int, bins: [Double]) {
-        guard let index = _tracks.firstIndex(where: { $0.id == trackId }) else { return }
+        guard let index = trackIndexById[trackId], _tracks.indices.contains(index), _tracks[index].id == trackId else { return }
         let status: WaveformStatus = bins.isEmpty ? .empty : .ready
         let updated = _tracks[index].withWaveformStatus(status)
         _tracks[index] = updated
@@ -264,13 +267,17 @@ class TrackMetadataManager: ObservableObject {
 
     private func rebuildTrackIndex() {
         var index: [Int: Track] = [:]
+        var positions: [Int: Int] = [:]
         index.reserveCapacity(_tracks.count)
-        for track in _tracks {
+        positions.reserveCapacity(_tracks.count)
+        for (position, track) in _tracks.enumerated() {
             if let id = track.id {
                 index[id] = track
+                positions[id] = position
             }
         }
         tracksById = index
+        trackIndexById = positions
     }
     
     private func scheduleUpdate() {

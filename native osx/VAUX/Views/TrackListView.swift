@@ -90,7 +90,9 @@ struct TrackTable: View {
     @Binding var columnWidths: [TrackColumn: CGFloat]
     @Binding var isTextFieldFocused: Bool
     @FocusState var isTableFocused: Bool
-    @ObservedObject var audioService: AudioService
+    /// Not observed: playback state reaches the waveform cells through their own
+    /// `TrackPlaybackState`, so a playback tick or play/pause does not re-run this body.
+    let audioService: AudioService
     @ObservedObject var metadataManager: TrackMetadataManager
     let waveformServiceHolder: WaveformServiceHolder
     let collectionService: CollectionService
@@ -190,20 +192,11 @@ struct TrackTable: View {
     
     @ViewBuilder
     private func waveformTableCell(for displayItem: TrackDisplayItem) -> some View {
-        let p = WaveformColumn.playbackParameters(track: displayItem.track, audioService: audioService)
-        let slot = waveformServiceHolder.waveformStore.slot(
-            for: displayItem.track.id ?? -1,
-            loadIfNeeded: displayItem.track.waveformStatus == .ready
-        )
-        WaveformColumn(
+        WaveformColumn.make(
             track: displayItem.track,
-            playbackProgress: p.progress,
-            isPlayingThisTrack: p.isPlayingThisTrack,
-            highDetailWaveform: p.highDetailWaveform,
             audioService: audioService,
             waveformServiceHolder: waveformServiceHolder,
-            collectionService: collectionService,
-            slot: slot
+            collectionService: collectionService
         )
         .id("waveform-\(displayItem.track.id ?? -1)")
         .help(tooltipForDisplayItem(displayItem))
@@ -663,11 +656,9 @@ struct TrackListView: View {
         }
         displayItems = buildDisplayItems(from: tracks)
         lastFilteredTrackIds = ids
-        // Warm the waveform cache for every analyzed track in the list before
-        // its row scrolls into view (bulk-loaded in chunks by the store).
-        waveformServiceHolder.waveformStore.prewarm(
-            ids: tracks.filter { $0.waveformStatus == .ready }.compactMap(\.id)
-        )
+        // Rows load their waveforms as they appear, plus a short look-ahead in this order
+        // (the store keeps a fixed budget instead of every track's samples).
+        waveformServiceHolder.waveformStore.setRowOrder(displayItems.map { $0.track.id ?? -1 })
     }
 
     /// Prefer cached rows when the ID list is unchanged so waveform/playback

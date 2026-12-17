@@ -61,6 +61,8 @@ class CollectionService: ObservableObject {
     // MARK: - Properties
     private var _tracks: [Track] = []
     private var tracksById: [Int: Track] = [:]
+    /// Position of each track in `_tracks`, so a single-track update needs no scan.
+    private var trackIndexById: [Int: Int] = [:]
     private let tracksSubject = CurrentValueSubject<[Track], Never>([])
     var tracks: [Track] {
         get { _tracks }
@@ -84,13 +86,38 @@ class CollectionService: ObservableObject {
 
     private func rebuildTracksById() {
         var index: [Int: Track] = [:]
+        var positions: [Int: Int] = [:]
         index.reserveCapacity(_tracks.count)
-        for track in _tracks {
+        positions.reserveCapacity(_tracks.count)
+        for (position, track) in _tracks.enumerated() {
             if let id = track.id {
                 index[id] = track
+                positions[id] = position
             }
         }
         tracksById = index
+        trackIndexById = positions
+    }
+
+    // MARK: - Collection generation
+
+    private let collectionGenerationLock = NSLock()
+    private var _collectionGeneration = 0
+
+    /// Changes whenever a collection is opened or closed. Work started for one collection
+    /// (waveform analysis, waveform loads) captures it and compares it before writing or
+    /// applying a result, so a late result from collection A cannot land in collection B,
+    /// whose track ids overlap. Readable from any thread.
+    var collectionGeneration: Int {
+        collectionGenerationLock.lock()
+        defer { collectionGenerationLock.unlock() }
+        return _collectionGeneration
+    }
+
+    private func bumpCollectionGeneration() {
+        collectionGenerationLock.lock()
+        _collectionGeneration &+= 1
+        collectionGenerationLock.unlock()
     }
 
     func makePlaylistPathLookup() -> PlaylistPathLookup {
@@ -114,7 +141,8 @@ class CollectionService: ObservableObject {
     /// Local tracks that still have no waveform (`nil`). Empty arrays are treated as processed (e.g. missing file).
     private(set) var missingWaveformCount = 0
     /// Lightweight per-track waveform completion. Does not republish the full `tracks` array.
-    let waveformDidUpdate = PassthroughSubject<(trackId: Int, bins: [Double]), Never>()
+    /// `generation` is the `collectionGeneration` the result belongs to.
+    let waveformDidUpdate = PassthroughSubject<(trackId: Int, bins: [Double], generation: Int), Never>()
     weak var waveformStatus: WaveformStatusModel?
     var pendingWaveformTrackIds: [Int] = []
     
@@ -173,6 +201,7 @@ class CollectionService: ObservableObject {
                 let (handle, report) = try openDatabase(path: definition.dbPath, rootPath: definition.rootPath)
                 database = handle
                 activeCollectionDefinition = definition
+                bumpCollectionGeneration()
                 isReadOnlyMode = sqlite3_db_readonly(handle, "main") == 1
                 installAutoBackupMutationHook()
                 return report
@@ -219,6 +248,7 @@ class CollectionService: ObservableObject {
         activeCollectionDefinition = nil
         localCollectionRootFolders = []
         isReadOnlyMode = false
+        bumpCollectionGeneration()
         
         DispatchQueue.main.async { [weak self] in
             self?.tracks = []
@@ -1432,12 +1462,23 @@ class CollectionService: ObservableObject {
     }
     
     // MARK: - Track Updates
-    func updateTrackWaveformData(trackId: Int, waveformData: [Double]) async throws {
+    /// Stores a waveform and tells the UI about it.
+    /// - Parameter generation: the `collectionGeneration` the track was read from. When the
+    ///   collection has changed since, nothing is written or applied. `nil` means "the current one".
+    func updateTrackWaveformData(trackId: Int, waveformData: [Double], generation: Int? = nil) async throws {
         print("[CollectionService] 💾 Updating waveform data for track \(trackId), data size: \(waveformData.count)")
         
         return try await withCheckedThrowingContinuation { continuation in
             databaseQueue.async {
                 do {
+                    // Opening and closing collections also run on this queue, so the
+                    // generation cannot change between this check and the write.
+                    let currentGeneration = self.collectionGeneration
+                    if let generation, generation != currentGeneration {
+                        print("[CollectionService] Dropping waveform for track \(trackId): it belongs to a collection that is no longer open")
+                        continuation.resume()
+                        return
+                    }
                     let securityAccess = self.ensureSecurityAccess()
                     defer { if securityAccess { self.stopSecurityAccess() } }
                     
@@ -1451,18 +1492,9 @@ class CollectionService: ObservableObject {
                     }
 
                     try self.upsertWaveformBlob(trackId: trackId, bins: waveformData, db: db)
-                    let status: WaveformStatus = waveformData.isEmpty ? .empty : .ready
 
                     Task { @MainActor in
-                        if let index = self._tracks.firstIndex(where: { $0.id == trackId }) {
-                            let updated = self._tracks[index].withWaveformStatus(status)
-                            self._tracks[index] = updated
-                            if let id = updated.id {
-                                self.tracksById[id] = updated
-                            }
-                            self.refreshMissingWaveformCount()
-                            self.waveformDidUpdate.send((trackId, waveformData))
-                        }
+                        self.applyWaveformCompletion(trackId: trackId, bins: waveformData, generation: currentGeneration)
                     }
                     
                     continuation.resume()
@@ -1471,6 +1503,26 @@ class CollectionService: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Applies a stored waveform to the in-memory track: one indexed update and a counter
+    /// change, no scan of the library and no republish of `tracks` (which would rebuild and
+    /// re-sort the tables). A result for another collection generation is ignored.
+    @MainActor
+    func applyWaveformCompletion(trackId: Int, bins: [Double], generation: Int) {
+        guard generation == collectionGeneration,
+              let index = trackIndexById[trackId],
+              _tracks.indices.contains(index),
+              _tracks[index].id == trackId else { return }
+        let previous = _tracks[index]
+        let updated = previous.withWaveformStatus(bins.isEmpty ? .empty : .ready)
+        _tracks[index] = updated
+        tracksById[trackId] = updated
+        if previous.needsWaveformAnalysis != updated.needsWaveformAnalysis {
+            missingWaveformCount = max(0, missingWaveformCount + (updated.needsWaveformAnalysis ? 1 : -1))
+            waveformStatus?.missingCount = missingWaveformCount
+        }
+        waveformDidUpdate.send((trackId, bins, generation))
     }
 
     /// Loads packed waveform samples for the given track ids. Missing rows are omitted.

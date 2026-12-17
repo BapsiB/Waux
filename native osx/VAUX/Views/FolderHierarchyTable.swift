@@ -13,7 +13,8 @@ struct FolderHierarchyTable: View {
     @Binding var columnWidths: [TrackColumn: CGFloat]
     @Binding var isTextFieldFocused: Bool
     @FocusState var isTableFocused: Bool
-    @ObservedObject var audioService: AudioService
+    /// Not observed: waveform cells follow playback through their own `TrackPlaybackState`.
+    let audioService: AudioService
     @ObservedObject var metadataManager: TrackMetadataManager
     let waveformServiceHolder: WaveformServiceHolder
     let collectionService: CollectionService
@@ -161,19 +162,11 @@ struct FolderHierarchyTable: View {
         case .track(let track):
             HStack(spacing: 4) {
                 Color.clear.frame(width: CGFloat(row.depth) * folderHierarchyIndentPerDepth)
-                let p = WaveformColumn.playbackParameters(track: track, audioService: audioService)
-                WaveformColumn(
+                WaveformColumn.make(
                     track: track,
-                    playbackProgress: p.progress,
-                    isPlayingThisTrack: p.isPlayingThisTrack,
-                    highDetailWaveform: p.highDetailWaveform,
                     audioService: audioService,
                     waveformServiceHolder: waveformServiceHolder,
-                    collectionService: collectionService,
-                    slot: waveformServiceHolder.waveformStore.slot(
-                        for: track.id ?? -1,
-                        loadIfNeeded: track.waveformStatus == .ready
-                    )
+                    collectionService: collectionService
                 )
                 .id("waveform-\(track.id ?? -1)")
                 .frame(maxWidth: innerCap)

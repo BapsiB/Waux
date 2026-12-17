@@ -46,27 +46,37 @@ struct CentralAudioPlayerControls: View {
                 
                 // Timeline with subtle slider
                 VStack(spacing: 4) {
-                    SubtleSlider(
-                        value: Binding(
-                            get: { audioService.duration > 0 ? audioService.currentTime / audioService.duration : 0 },
-                            set: { ratio in
-                                audioService.seekToRatio(ratio)
-                            }
-                        ),
-                        onChanged: { ratio in
-                            audioService.seekToRatio(ratio)
-                        },
-                        currentTime: audioService.currentTime,
-                        totalDuration: audioService.duration
-                    )
-                    .disabled(audioService.currentTrack == nil || audioService.isLoading)
-                    .frame(maxWidth: .infinity)
+                    PlaybackPositionSlider(audioService: audioService, clock: audioService.clock)
+                        .disabled(audioService.currentTrack == nil || audioService.isLoading)
+                        .frame(maxWidth: .infinity)
                     
                 }
             }
             .frame(maxWidth: .infinity)
             .padding(.leading, 10) // Add a little spacing between artwork and content
         }
+    }
+}
+
+/// The position slider: the only part of the player that follows the ~10 Hz playback clock.
+private struct PlaybackPositionSlider: View {
+    let audioService: AudioService
+    @ObservedObject var clock: PlaybackClock
+
+    var body: some View {
+        SubtleSlider(
+            value: Binding(
+                get: { clock.progress },
+                set: { ratio in
+                    audioService.seekToRatio(ratio)
+                }
+            ),
+            onChanged: { ratio in
+                audioService.seekToRatio(ratio)
+            },
+            currentTime: clock.currentTime,
+            totalDuration: clock.duration
+        )
     }
 }
 
