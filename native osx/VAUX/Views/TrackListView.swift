@@ -1,6 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import AppKit
+import Combine
 
 /// Posted when the track table handles a row double-click (before SwiftUI cells see the event). Cells use this to cancel pending single-click-to-edit.
 private extension Notification.Name {
@@ -98,14 +99,15 @@ struct TrackTable: View {
     let onKeyPressSpace: () -> Void
     let onColumnWidthChange: () -> Void
     let onGroupToggle: (String) -> Void
+    /// Stable reference the row drag providers read the selection through (see `TrackTableRows`).
+    @State private var dragSelection = TrackTableDragSelection()
     
     var body: some View {
-        Table(displayItems, selection: $selectedTracks, sortOrder: $sortOrder, columnCustomization: $columnCustomization) {
-            TableColumn("⚙︎") { (displayItem: TrackDisplayItem) in
-                dragHandle(for: displayItem)
-            }
-            .width(24)
-            
+        // Live binding for the drag providers; a reference, so the rows below stay equal.
+        let _ = { dragSelection.binding = $selectedTracks }()
+        // Whole rows are draggable (like Finder or Music): the table drags every selected row,
+        // asking each row for its own item.
+        Table(of: TrackDisplayItem.self, selection: $selectedTracks, sortOrder: $sortOrder, columnCustomization: $columnCustomization) {
             TableColumn("Waveform", value: \.track.waveformPointCount) { displayItem in
                 waveformTableCell(for: displayItem)
             }
@@ -159,6 +161,8 @@ struct TrackTable: View {
             }
             .width(min: 72, ideal: columnWidths[.type] ?? 100, max: 160)
             .customizationID(TrackColumn.type.rawValue)
+        } rows: {
+            TrackTableRows(items: displayItems, selection: dragSelection)
         }
         .tableStyle(.bordered)
         .focusable()
@@ -209,11 +213,10 @@ struct TrackTable: View {
     private func artistTableCell(for displayItem: TrackDisplayItem) -> some View {
         EditableTrackCell(
             text: displayItem.track.artist,
-            track: displayItem.track,
+            trackId: displayItem.track.id,
             property: "artist",
             isSelected: selectedTracks.contains(displayItem.id),
-            metadataManager: metadataManager,
-            onDoubleClick: nil
+            metadataManager: metadataManager
         )
             .padding(.vertical, 2)
             .background(backgroundForDisplayItem(displayItem))
@@ -223,11 +226,10 @@ struct TrackTable: View {
     private func albumTableCell(for displayItem: TrackDisplayItem) -> some View {
         EditableTrackCell(
             text: displayItem.track.album,
-            track: displayItem.track,
+            trackId: displayItem.track.id,
             property: "album",
             isSelected: selectedTracks.contains(displayItem.id),
-            metadataManager: metadataManager,
-            onDoubleClick: nil
+            metadataManager: metadataManager
         )
             .padding(.vertical, 2)
             .background(backgroundForDisplayItem(displayItem))
@@ -265,8 +267,10 @@ struct TrackTable: View {
     @ViewBuilder
     private func tagsTableCell(for displayItem: TrackDisplayItem) -> some View {
         if let trackId = displayItem.track.id {
+            // Read once per row: includes optimistic tag edits not yet saved to the collection.
             InteractiveTagsView_New(
                 trackId: trackId,
+                tags: metadataManager.getTrack(id: trackId)?.generalTags ?? displayItem.track.generalTags,
                 metadataManager: metadataManager,
                 isTextFieldFocused: $isTextFieldFocused
             )
@@ -282,6 +286,10 @@ struct TrackTable: View {
             // Enhanced chevron indicator for container tracks
             if case .container(let groupedTrack) = displayItem {
                 Button(action: {
+                    // The press also reached the row's click-to-edit monitor: this click is for the chevron.
+                    if let trackId = displayItem.track.id {
+                        InlineEditClickTracker.shared.cancel(trackId: trackId)
+                    }
                     onGroupToggle(groupedTrack.group.id)
                 }) {
                     ZStack {
@@ -338,13 +346,12 @@ struct TrackTable: View {
                         
                         EditableTrackCell(
                             text: displayItem.track.title,
-                            track: displayItem.track,
+                            trackId: displayItem.track.id,
                             property: "title",
                             isSelected: selectedTracks.contains(displayItem.id),
                             fontWeight: displayItem.isContainer ? .semibold : 
                                        displayItem.isMember ? .regular : .medium,
-                            metadataManager: metadataManager,
-                            onDoubleClick: nil
+                            metadataManager: metadataManager
                         )
                             .foregroundColor(displayItem.isContainer ? .accentColor : .primary)
                     }
@@ -408,8 +415,10 @@ struct TrackTable: View {
     @ViewBuilder
     private func ratingCell(for displayItem: TrackDisplayItem) -> some View {
         if let trackId = displayItem.track.id {
+            // Read once per row: includes an optimistic rating not yet saved to the collection.
             InteractiveStarRating_New(
                 trackId: trackId,
+                rating: metadataManager.getTrack(id: trackId)?.rating ?? displayItem.track.rating,
                 metadataManager: metadataManager
             )
         }
@@ -423,124 +432,6 @@ struct TrackTable: View {
             Text(track.sourceType.rawValue.capitalized)
                 .font(.caption)
                 .foregroundColor(.secondary)
-        }
-    }
-    
-    @ViewBuilder
-    private func dragHandle(for displayItem: TrackDisplayItem) -> some View {
-        let tooltipText = tooltipForDisplayItem(displayItem)
-        
-        if #available(macOS 13.0, *) {
-            Image(systemName: dragIconForDisplayItem(displayItem))
-                .foregroundColor(.secondary)
-                .font(.caption)
-                .frame(width: 16, height: 16)
-                .contentShape(Rectangle())
-                .help(tooltipText)
-                .onDrag({
-                    TrackDragItemProvider.make(for: tracksForDrag(from: displayItem.track))
-                }, preview: {
-                    dragPreview(for: displayItem.track)
-                })
-                .onHover { hovering in
-                    // When the preview is about to show and hover starts during drag, mark drag kind
-                    if hovering {
-                        Task { @MainActor in
-                            DragStateManager.shared.beginTrackDrag()
-                        }
-                    }
-                }
-                .contextMenu {
-                    // Column visibility controls when right-clicking the drag handle
-                    ForEach(TrackColumn.trackListTableColumns, id: \.self) { column in
-                        Button {
-                            if visibleColumns.contains(column) {
-                                // Always keep title and waveform columns visible
-                                if column != .title && column != .waveformData && visibleColumns.count > 2 {
-                                    visibleColumns.remove(column)
-                                }
-                            } else {
-                                visibleColumns.insert(column)
-                            }
-                        } label: {
-                            HStack {
-                                Text(column.displayName)
-                                Spacer()
-                                if visibleColumns.contains(column) {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                        .disabled(column == .title || column == .waveformData)
-                    }
-                    Divider()
-                    Button("Show All Columns") {
-                        visibleColumns = Set(TrackColumn.trackListTableColumns)
-                    }
-                    Button("Show Default Columns") {
-                        visibleColumns = [.waveformData, .title, .artist, .album, .duration, .rating, .generalTags, .type, .dateAdded]
-                    }
-                }
-        } else {
-            Image(systemName: dragIconForDisplayItem(displayItem))
-                .foregroundColor(.secondary)
-                .font(.caption)
-                .frame(width: 16, height: 16)
-                .contentShape(Rectangle())
-                .help(tooltipText)
-                .onDrag {
-                    TrackDragItemProvider.make(for: tracksForDrag(from: displayItem.track))
-                }
-                .onHover { hovering in
-                    if hovering {
-                        Task { @MainActor in
-                            DragStateManager.shared.beginTrackDrag()
-                        }
-                    }
-                }
-                .contextMenu {
-                    // Column visibility controls when right-clicking the drag handle
-                    ForEach(TrackColumn.trackListTableColumns, id: \.self) { column in
-                        Button {
-                            if visibleColumns.contains(column) {
-                                // Always keep title and waveform columns visible
-                                if column != .title && column != .waveformData && visibleColumns.count > 2 {
-                                    visibleColumns.remove(column)
-                                }
-                            } else {
-                                visibleColumns.insert(column)
-                            }
-                        } label: {
-                            HStack {
-                                Text(column.displayName)
-                                Spacer()
-                                if visibleColumns.contains(column) {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                        .disabled(column == .title || column == .waveformData)
-                    }
-                    Divider()
-                    Button("Show All Columns") {
-                        visibleColumns = Set(TrackColumn.trackListTableColumns)
-                    }
-                    Button("Show Default Columns") {
-                        visibleColumns = [.waveformData, .title, .artist, .album, .duration, .rating, .generalTags, .type, .dateAdded]
-                    }
-                }
-        }
-    }
-    
-    // Helper method to get appropriate drag icon for display item type
-    private func dragIconForDisplayItem(_ displayItem: TrackDisplayItem) -> String {
-        switch displayItem {
-        case .container:
-            return "rectangle.3.group"
-        case .groupMember:
-            return "line.3.horizontal"
-        case .individual:
-            return "line.3.horizontal"
         }
     }
     
@@ -582,68 +473,6 @@ struct TrackTable: View {
         }
     }
 
-    // MARK: - Drag support (file URLs for external apps + plain text for in-app)
-
-    private func tracksForDrag(from track: Track) -> [Track] {
-        // Find the display item for this track
-        guard let trackDisplayItem = displayItems.first(where: { $0.track.id == track.id }) else {
-            return [track]
-        }
-        
-        // Check if this display item is selected
-        if selectedTracks.contains(trackDisplayItem.id) && !selectedTracks.isEmpty {
-            // Return all selected tracks, handling containers properly
-            return getTracksFromSelectedDisplayItems()
-        } else {
-            // Single track drag - handle container tracks
-            return getTracksFromDisplayItem(trackDisplayItem)
-        }
-    }
-    
-    /// Gets all tracks from selected display items, handling containers properly
-    private func getTracksFromSelectedDisplayItems() -> [Track] {
-        var tracks: [Track] = []
-        var processedGroupIds: Set<String> = []
-        
-        for selectedId in selectedTracks {
-            guard let displayItem = displayItems.first(where: { $0.id == selectedId }) else { continue }
-            
-            switch displayItem {
-            case .individual(let track):
-                tracks.append(track)
-                
-            case .container(let groupedTrack):
-                // For container tracks, add the main track (represents the group)
-                tracks.append(groupedTrack.mainTrack)
-                processedGroupIds.insert(groupedTrack.group.id)
-                
-            case .groupMember(let track, let groupId):
-                // Only add group members if their container isn't already selected
-                if !processedGroupIds.contains(groupId) {
-                    tracks.append(track)
-                }
-            }
-        }
-        
-        return tracks
-    }
-    
-    /// Gets tracks from a single display item, handling containers properly
-    private func getTracksFromDisplayItem(_ displayItem: TrackDisplayItem) -> [Track] {
-        switch displayItem {
-        case .individual(let track):
-            return [track]
-            
-        case .container(let groupedTrack):
-            // For container tracks, return the main track (represents the group)
-            return [groupedTrack.mainTrack]
-            
-        case .groupMember(let track, _):
-            // For group members, return the individual track
-            return [track]
-        }
-    }
-    
     @ViewBuilder
     private func backgroundForDisplayItem(_ displayItem: TrackDisplayItem) -> some View {
         switch displayItem {
@@ -678,83 +507,47 @@ struct TrackTable: View {
         return trackGroupService.groups.first { $0.id == groupId }
     }
 
-    @available(macOS 13.0, *)
-    @ViewBuilder
-    private func dragPreview(for track: Track) -> some View {
-        let tracks = tracksForDrag(from: track)
-        let dragInfo = getDragPreviewInfo(for: track, tracks: tracks)
-        
-        HStack(spacing: 8) {
-            Image(systemName: dragInfo.icon)
-                .font(.title2)
-                .foregroundColor(dragInfo.iconColor)
-            
-            VStack(alignment: .leading, spacing: 2) {
-                Text(dragInfo.title)
-                    .font(.caption)
-                    .fontWeight(.medium)
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-                    .fixedSize()
-                
-                if let subtitle = dragInfo.subtitle {
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
-            }
-        }
-        .padding(8)
-        .background(.regularMaterial)
-        .cornerRadius(8)
-        .shadow(radius: 2)
-        .frame(minWidth: 160, minHeight: 60)
+}
+
+/// Holds `TrackTable`'s selection binding for the row drag providers.
+final class TrackTableDragSelection {
+    var binding: Binding<Set<TrackDisplayItem.ID>>?
+}
+
+/// `TrackTable`'s rows, each draggable (file URLs for external apps + plain text for in-app).
+///
+/// Its own `Equatable` type on purpose: `.itemProvider` closures are new on every evaluation,
+/// so rows built inline in `TrackTable.body` were re-diffed for every row (10k rows: ~200 ms)
+/// on each playback tick and selection change. Equal items and the same selection reference
+/// let SwiftUI skip them.
+struct TrackTableRows: TableRowContent, Equatable {
+    let items: [TrackDisplayItem]
+    let selection: TrackTableDragSelection
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.selection === rhs.selection && lhs.items == rhs.items
     }
-    
-    /// Gets preview information for drag operation
-    private func getDragPreviewInfo(for track: Track, tracks: [Track]) -> (icon: String, iconColor: Color, title: String, subtitle: String?) {
-        // Find the display item for this track to determine context
-        guard let trackDisplayItem = displayItems.first(where: { $0.track.id == track.id }) else {
-            return ("music.note", .primary, track.displayTitle, nil)
+
+    var tableRowBody: some TableRowContent<TrackDisplayItem> {
+        ForEach(items) { displayItem in
+            TableRow(displayItem)
+                .itemProvider { [selection] in
+                    Self.dragItemProvider(for: displayItem, selected: selection.binding?.wrappedValue ?? [])
+                }
         }
-        
-        // Handle multiple selection
-        if selectedTracks.count > 1 {
-            let containerCount = selectedTracks.compactMap { selectedId in
-                displayItems.first(where: { $0.id == selectedId })
-            }.filter { item in
-                if case .container = item { return true }
-                return false
-            }.count
-            
-            let individualCount = tracks.count - containerCount
-            
-            if containerCount > 0 && individualCount > 0 {
-                return ("rectangle.3.group", .accentColor, "\(selectedTracks.count) items", "\(containerCount) groups, \(individualCount) tracks")
-            } else if containerCount > 0 {
-                return ("rectangle.3.group", .accentColor, "\(containerCount) track groups", nil)
-            } else {
-                return ("music.note.list", .primary, "\(tracks.count) tracks", nil)
-            }
+    }
+
+    /// Drag item for one row. The table calls this for every selected row when a drag starts
+    /// (and on mouse-down), so it only looks at its own row.
+    /// A group container drags its main track; a member row whose container is also selected
+    /// returns nil, so the drag carries that group once.
+    private static func dragItemProvider(for displayItem: TrackDisplayItem, selected: Set<TrackDisplayItem.ID>) -> NSItemProvider? {
+        if case .groupMember(_, let groupId) = displayItem,
+           selected.contains(displayItem.id),
+           selected.contains(TrackDisplayItem.containerId(groupId: groupId)) {
+            return nil
         }
-        
-        // Handle single item drag
-        switch trackDisplayItem {
-        case .container(let groupedTrack):
-            return ("rectangle.3.group", .accentColor, groupedTrack.title, "\(groupedTrack.trackCount) tracks in group")
-            
-        case .groupMember(let track, let groupId):
-            if let group = getGroupById(groupId), track.id == group.mainTrackId {
-                return ("star.fill", .yellow, track.displayTitle, "Main track in group")
-            } else {
-                return ("music.note", .secondary, track.displayTitle, "Group member")
-            }
-            
-        case .individual(let track):
-            return ("music.note", .primary, track.displayTitle, nil)
-        }
+        return TrackDragItemProvider.make(for: [displayItem.track])
     }
 }
 
@@ -1757,6 +1550,7 @@ struct TrackListView: View {
         if let trackId = track.id {
             InteractiveStarRating_New(
                 trackId: trackId,
+                rating: metadataManager.getTrack(id: trackId)?.rating ?? track.rating,
                 metadataManager: metadataManager
             )
         }
@@ -2273,7 +2067,20 @@ class TableSelectionView: NSView {
             }
         }
         
+        notePressForInlineEdit(event, in: window)
         return event
+    }
+    
+    /// A plain press on an editable cell of an already selected row may start inline editing.
+    /// The table still handles the press (selection, row drag); `InlineEditClickTracker` decides
+    /// once the button is released whether it was a click.
+    private func notePressForInlineEdit(_ event: NSEvent, in window: NSWindow) {
+        guard let tableView = findTableView(in: window.contentView),
+              let (row, property) = InlineEditClickTracker.editableCellPress(event, in: tableView, window: window),
+              row < displayItems.count else { return }
+        let item = displayItems[row]
+        guard selectedDisplayItems.wrappedValue.contains(item.id), let trackId = item.track.id else { return }
+        InlineEditClickTracker.shared.pressOnSelectedCell(.init(trackId: trackId, property: property))
     }
     
     required init?(coder: NSCoder) {
@@ -2328,172 +2135,255 @@ class TableSelectionView: NSView {
 }
 
 // MARK: - Editable Track Cell
+
+/// Shared single-click-to-edit timer for `EditableTrackCell`.
+///
+/// Cells never take clicks themselves (so a press on any text cell can start a native row drag);
+/// the tables' AppKit mouse monitors report presses on already selected editable cells here.
+/// One instance serves every cell, so rows carry no per-cell click counters or work items.
+/// Only one cell can have a pending click at a time.
+@MainActor
+final class InlineEditClickTracker {
+    struct Key: Hashable {
+        let trackId: Int
+        let property: String
+    }
+
+    static let shared = InlineEditClickTracker()
+
+    /// Selected `EditableTrackCell`s listen for their key here.
+    let editRequests = PassthroughSubject<Key, Never>()
+
+    /// Delay before a single click on a selected cell starts editing (a second click cancels it).
+    private let editDelay: TimeInterval = 0.5
+    /// A press that moves further than this (points) is not a click.
+    private let clickSlop: CGFloat = 4
+
+    private var pendingKey: Key?
+    private var pendingWork: DispatchWorkItem?
+    /// Bumped by every new press, so an older press still waiting for its mouse-up gives up.
+    private var pressGeneration = 0
+    private var doubleClickObserver: NSObjectProtocol?
+
+    private init() {
+        // AppKit-level row double-click (TableSelectionView) cancels a pending single-click edit.
+        doubleClickObserver = NotificationCenter.default.addObserver(
+            forName: .trackListRowDoubleClicked,
+            object: nil,
+            queue: nil
+        ) { [weak self] note in
+            guard let trackId = note.userInfo?["trackId"] as? Int else { return }
+            MainActor.assumeIsolated {
+                self?.cancel(trackId: trackId)
+            }
+        }
+    }
+
+    /// Editable column (by `NSTableColumn.title`) to the metadata property it edits.
+    static func property(forColumnTitle title: String) -> String? {
+        switch title {
+        case "Title": return "title"
+        case "Artist": return "artist"
+        case "Album": return "album"
+        case "Composer": return "composer"
+        default: return nil
+        }
+    }
+
+    /// Row and edited property for a plain single press on an editable cell of `tableView`, or nil.
+    /// Used by the tables' AppKit mouse monitors; the caller checks that the row was selected.
+    static func editableCellPress(_ event: NSEvent, in tableView: NSTableView, window: NSWindow) -> (row: Int, property: String)? {
+        guard event.clickCount == 1,
+              event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
+              window.contentView?.hitTest(event.locationInWindow)?.isDescendant(of: tableView) == true else { return nil }
+        let point = tableView.convert(event.locationInWindow, from: nil)
+        let row = tableView.row(at: point)
+        let column = tableView.column(at: point)
+        guard row >= 0, column >= 0, column < tableView.tableColumns.count,
+              let property = property(forColumnTitle: tableView.tableColumns[column].title) else { return nil }
+        return (row, property)
+    }
+
+    /// A plain mouse-down on an editable cell of a row that was already selected.
+    ///
+    /// The table still gets the event (selection, row drag). Once the button is released, the
+    /// press counts as a click only if no drag started and the pointer stayed put; the edit then
+    /// starts after `editDelay` unless a second click arrives.
+    func pressOnSelectedCell(_ key: Key) {
+        cancelPending()
+        pressGeneration += 1
+        let generation = pressGeneration
+        let dragPasteboardChange = NSPasteboard(name: .drag).changeCount
+        let start = NSEvent.mouseLocation
+        let deadline = Date().addingTimeInterval(10)
+
+        func check() {
+            guard generation == pressGeneration else { return }
+            if NSEvent.pressedMouseButtons & 1 != 0 {
+                // Still pressed: the table is tracking the press, or a drag is under way.
+                guard Date() < deadline else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { check() }
+                return
+            }
+            let end = NSEvent.mouseLocation
+            let moved = hypot(end.x - start.x, end.y - start.y)
+            guard NSPasteboard(name: .drag).changeCount == dragPasteboardChange, moved <= clickSlop else { return }
+            registerClick(key)
+        }
+        DispatchQueue.main.async { check() }
+    }
+
+    private func registerClick(_ key: Key) {
+        // A multi-click is never an edit (the AppKit row monitors consume its second mouse-down).
+        if (NSApp.currentEvent?.clickCount ?? 1) >= 2 {
+            cancelPending()
+            return
+        }
+        cancelPending()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.pendingKey == key else { return }
+            self.pendingKey = nil
+            self.pendingWork = nil
+            self.editRequests.send(key)
+        }
+        pendingKey = key
+        pendingWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + editDelay, execute: work)
+    }
+
+    func cancel(_ key: Key) {
+        if pendingKey == key { cancelPending() }
+    }
+
+    func cancel(trackId: Int) {
+        pressGeneration += 1
+        if pendingKey?.trackId == trackId { cancelPending() }
+    }
+
+    private func cancelPending() {
+        pendingWork?.cancel()
+        pendingWork = nil
+        pendingKey = nil
+    }
+}
+
+/// Inline-editable text cell.
+///
+/// Rows show a plain `Text`; the `TextField` (with its draft and focus state) exists only while
+/// the cell is being edited. Editing starts with a single click on an already selected row
+/// (recognized by the table's AppKit mouse monitor, see `InlineEditClickTracker`) and commits on
+/// Return, on losing focus or when the row is deselected. The label never takes clicks, so
+/// selection, double-click and whole-row dragging stay with the table.
+/// `metadataManager` is deliberately not observed: the cell's value comes from its row.
 struct EditableTrackCell: View {
     let text: String
-    let track: Track
+    let trackId: Int?
     let property: String
     let isSelected: Bool
     var fontWeight: Font.Weight? = nil
-    @ObservedObject var metadataManager: TrackMetadataManager
-    /// When nil, double-click-to-play is handled by `TableSelectionView` (AppKit) so it works on unselected rows.
-    let onDoubleClick: ((Track) -> Void)?
-    
+    let metadataManager: TrackMetadataManager
+
     @State private var isEditing = false
-    @State private var editedText: String?
-    @FocusState private var isFocused: Bool
-    
-    @State private var clickCount = 0
-    @State private var workItem: DispatchWorkItem?
-    @State private var lastSelectionTime: Date = .distantPast
-    
+    /// The last value committed here, shown until the row's own text changes (saving is async).
+    @State private var committed: CommittedEdit?
+
+    private struct CommittedEdit: Equatable {
+        let value: String
+        let replacedText: String
+    }
+
     init(
         text: String,
-        track: Track,
+        trackId: Int?,
         property: String,
         isSelected: Bool,
         fontWeight: Font.Weight? = nil,
-        metadataManager: TrackMetadataManager,
-        onDoubleClick: ((Track) -> Void)? = nil
+        metadataManager: TrackMetadataManager
     ) {
         self.text = text
-        self.track = track
+        self.trackId = trackId
         self.property = property
         self.isSelected = isSelected
         self.fontWeight = fontWeight
         self.metadataManager = metadataManager
-        self.onDoubleClick = onDoubleClick
     }
-    
+
+    private var displayedText: String {
+        if let committed, committed.replacedText == text { return committed.value }
+        return text
+    }
+
+    private var clickKey: InlineEditClickTracker.Key {
+        InlineEditClickTracker.Key(trackId: trackId ?? -1, property: property)
+    }
+
     var body: some View {
         ZStack(alignment: .leading) {
             if isEditing {
-                TextField("", text: Binding(
-                    get: { editedText ?? text },
-                    set: { editedText = $0 }
-                ))
-                .textFieldStyle(.plain)
-                .focused($isFocused)
-                .onSubmit {
-                    commitEdit()
-                }
-                .onChange(of: isFocused) { focused in
-                    if !focused {
-                        commitEdit()
+                InlineTextFieldEditor(initialText: displayedText, isSelected: isSelected, onCommit: commitEdit)
+            } else if isSelected, trackId != nil {
+                // Only selected cells listen for an edit request (a handful of rows at most).
+                label
+                    .onReceive(InlineEditClickTracker.shared.editRequests) { key in
+                        if key == clickKey, isSelected {
+                            isEditing = true
+                        }
                     }
-                }
-                .onAppear {
-                    if editedText == nil {
-                        editedText = text
-                    }
-                    isFocused = true
-                }
             } else {
-                Text(editedText ?? text)
-                    .fontWeight(fontWeight)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    // KEY: Only allow hit testing when selected.
-                    // When not selected, clicks pass through to NSTableView for row selection.
-                    // When selected, our gesture handles single-click-to-edit and double-click-to-play.
-                    .allowsHitTesting(isSelected)
-                    .onTapGesture {
-                        handleClick()
-                    }
+                label
             }
         }
-        .onChange(of: isSelected) { selected in
-            if selected {
-                lastSelectionTime = Date()
-            } else {
-                workItem?.cancel()
-                clickCount = 0
-                if isEditing {
-                    commitEdit()
-                }
-            }
-        }
-        .onChange(of: text) { newText in
-            editedText = newText
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .trackListRowDoubleClicked)) { note in
-            guard let tid = note.userInfo?["trackId"] as? Int, tid == track.id else { return }
-            workItem?.cancel()
-            clickCount = 0
-        }
-        .onAppear {
-            if isSelected {
-                lastSelectionTime = Date()
-            }
-            if editedText == nil {
-                editedText = text
+        .onChange(of: isSelected) { _, selected in
+            if !selected {
+                InlineEditClickTracker.shared.cancel(clickKey)
             }
         }
     }
-    
-    private func handleClick() {
-        if let onDoubleClick = onDoubleClick {
-            handleClickLegacyDoubleClickToPlay(onDoubleClick: onDoubleClick)
-        } else {
-            // Double-click is handled at NSTableView level; only schedule single-click-to-edit.
-            clickCount += 1
-            if clickCount == 1 {
-                let task = DispatchWorkItem {
-                    if clickCount == 1 && isSelected {
-                        startEditing()
-                    }
-                    clickCount = 0
-                }
-                workItem = task
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: task)
-            } else {
-                workItem?.cancel()
-                clickCount = 0
-            }
-        }
+
+    private var label: some View {
+        Text(displayedText)
+            .fontWeight(fontWeight)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            // Clicks and drags go to the table (row selection, double-click, row drag).
+            .allowsHitTesting(false)
     }
-    
-    /// Used when `onDoubleClick` is set (e.g. folder hierarchy table), where cell-level play is still required.
-    private func handleClickLegacyDoubleClickToPlay(onDoubleClick: @escaping (Track) -> Void) {
-        let now = Date()
-        let timeSinceSelection = now.timeIntervalSince(lastSelectionTime)
-        
-        clickCount += 1
-        
-        if clickCount == 1 {
-            if timeSinceSelection < 0.3 {
-                clickCount = 0
-                onDoubleClick(track)
-            } else {
-                let task = DispatchWorkItem {
-                    if clickCount == 1 && isSelected {
-                        startEditing()
-                    }
-                    clickCount = 0
-                }
-                workItem = task
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: task)
-            }
-        } else {
-            workItem?.cancel()
-            clickCount = 0
-            onDoubleClick(track)
-        }
-    }
-    
-    private func startEditing() {
-        editedText = text
-        isEditing = true
-    }
-    
-    private func commitEdit() {
+
+    private func commitEdit(_ value: String) {
         guard isEditing else { return }
         isEditing = false
-        
-        let currentVal = editedText ?? text
-        if currentVal != text {
-            Task { @MainActor in
-                try? await metadataManager.updateTrackMetadata(trackId: track.id!, updates: [property: currentVal])
-            }
+        guard value != text, let trackId else { return }
+        committed = CommittedEdit(value: value, replacedText: text)
+        Task { @MainActor in
+            try? await metadataManager.updateTrackMetadata(trackId: trackId, updates: [property: value])
         }
+    }
+}
+
+/// The `TextField` used while an `EditableTrackCell` is being edited. Created on demand.
+private struct InlineTextFieldEditor: View {
+    let isSelected: Bool
+    let onCommit: (String) -> Void
+
+    @State private var draft: String
+    @FocusState private var isFocused: Bool
+
+    init(initialText: String, isSelected: Bool, onCommit: @escaping (String) -> Void) {
+        self.isSelected = isSelected
+        self.onCommit = onCommit
+        _draft = State(initialValue: initialText)
+    }
+
+    var body: some View {
+        TextField("", text: $draft)
+            .textFieldStyle(.plain)
+            .focused($isFocused)
+            .onSubmit { onCommit(draft) }
+            .onChange(of: isFocused) { _, focused in
+                if !focused { onCommit(draft) }
+            }
+            .onChange(of: isSelected) { _, selected in
+                if !selected { onCommit(draft) }
+            }
+            .onAppear { isFocused = true }
     }
 }

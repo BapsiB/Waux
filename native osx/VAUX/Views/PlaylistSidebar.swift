@@ -457,98 +457,83 @@ struct PlaylistSidebar: View {
         }
     }
 
+    /// Track drops: a table row drag brings one provider per dragged row (each with
+    /// newline-separated paths). All providers are read first, then added in one call, so the
+    /// tracks keep their row order and one snackbar reports the result.
     private func handleDrop(providers: [NSItemProvider], into playlist: Playlist) -> Bool {
-        print("🔍 [PlaylistSidebar] handleDrop called:")
-        print("   - Playlist: \(playlist.name)")
-        print("   - Providers count: \(providers.count)")
-        
-        var handled = false
-        for (index, provider) in providers.enumerated() {
-            print("   - Provider \(index):")
-            print("     - Has plainText: \(provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier))")
-            print("     - Registered types: \(provider.registeredTypeIdentifiers)")
-            
-            if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
-                print("   - Loading NSString object...")
-                _ = provider.loadObject(ofClass: NSString.self) { object, error in
-                    print("   - loadObject callback:")
-                    print("     - Object: \(String(describing: object))")
-                    print("     - Error: \(String(describing: error))")
-                    print("     - Object type: \(type(of: object))")
-                    
-                    if let error = error {
-                        print("   - ❌ Error loading object: \(error)")
-                        return
-                    }
-                    
-                    guard let nsText = object as? NSString else {
-                        print("   - ❌ Failed to cast object to NSString")
-                        print("     - Object: \(String(describing: object))")
-                        return
-                    }
-                    
-                    print("   - ✅ Successfully loaded NSString:")
-                    print("     - Length: \(nsText.length)")
-                    print("     - Content: '\(nsText)'")
-                    
-                    let text = nsText as String
-                    let paths = text
-                        .split(separator: "\n")
-                        .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .filter { !$0.isEmpty }
-                    
-                    print("   - Parsed paths:")
-                    print("     - Count: \(paths.count)")
-                    print("     - Paths: \(paths)")
-                    
-                    if paths.isEmpty { 
-                        print("   - ⚠️ No valid paths found")
-                        return 
-                    }
-                    
-                    Task {
-                        print("   - 🚀 Adding tracks to playlist...")
-                        do {
-                            let result = try await playlistService.addTracksToPlaylist(playlistId: playlist.id, trackPaths: paths)
-                            print("   - ✅ Finished adding tracks: \(result.newTracks) new, \(result.duplicateTracks) duplicates")
-                            
-                            if result.duplicateTracks > 0 {
-                                let name = playlist.name
-                                let dup = result.duplicateTracks
-                                let new = result.newTracks
-                                let message: String
-                                if new > 0 {
-                                    let added = new == 1 ? "1 track" : "\(new) tracks"
-                                    if dup == 1 {
-                                        message = "Added \(added). One was already in \"\(name)\"."
-                                    } else {
-                                        message = "Added \(added). \(dup) were already in \"\(name)\"."
-                                    }
-                                } else if dup == 1 {
-                                    message = "That track was already in \"\(name)\""
-                                } else {
-                                    message = "\(dup) tracks were already in \"\(name)\""
-                                }
-                                await MainActor.run {
-                                    playlistService.showSnackbar(message: message)
-                                }
-                            }
-                        } catch {
-                            print("     - ❌ Failed to add tracks: \(error)")
-                            await MainActor.run {
-                                errorMessage = error.localizedDescription
-                                showingErrorAlert = true
-                            }
-                        }
-                    }
-                }
-                handled = true
-            }
+        let textProviders = providers.filter {
+            $0.hasItemConformingToTypeIdentifier(UTType.plainText.identifier)
         }
+        print("🔍 [PlaylistSidebar] handleDrop: playlist \(playlist.name), providers \(providers.count), text \(textProviders.count)")
         Task { @MainActor in
             DragStateManager.shared.reset()
         }
-        return handled
+        guard !textProviders.isEmpty else { return false }
+
+        let texts = DroppedTexts(count: textProviders.count)
+        let group = DispatchGroup()
+        for (index, provider) in textProviders.enumerated() {
+            group.enter()
+            _ = provider.loadObject(ofClass: NSString.self) { object, error in
+                if let error {
+                    print("   - ❌ Error loading dropped text: \(error)")
+                }
+                texts.set(index, (object as? NSString) as String?)
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            var seen = Set<String>()
+            let paths = texts.inOrder()
+                .flatMap { $0.split(separator: "\n") }
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+            print("   - Parsed \(paths.count) paths")
+            guard !paths.isEmpty else {
+                print("   - ⚠️ No valid paths found")
+                return
+            }
+            addDroppedTracks(paths: paths, to: playlist)
+        }
+        return true
+    }
+
+    private func addDroppedTracks(paths: [String], to playlist: Playlist) {
+        Task {
+            print("   - 🚀 Adding tracks to playlist...")
+            do {
+                let result = try await playlistService.addTracksToPlaylist(playlistId: playlist.id, trackPaths: paths)
+                print("   - ✅ Finished adding tracks: \(result.newTracks) new, \(result.duplicateTracks) duplicates")
+                
+                if result.duplicateTracks > 0 {
+                    let name = playlist.name
+                    let dup = result.duplicateTracks
+                    let new = result.newTracks
+                    let message: String
+                    if new > 0 {
+                        let added = new == 1 ? "1 track" : "\(new) tracks"
+                        if dup == 1 {
+                            message = "Added \(added). One was already in \"\(name)\"."
+                        } else {
+                            message = "Added \(added). \(dup) were already in \"\(name)\"."
+                        }
+                    } else if dup == 1 {
+                        message = "That track was already in \"\(name)\""
+                    } else {
+                        message = "\(dup) tracks were already in \"\(name)\""
+                    }
+                    await MainActor.run {
+                        playlistService.showSnackbar(message: message)
+                    }
+                }
+            } catch {
+                print("     - ❌ Failed to add tracks: \(error)")
+                await MainActor.run {
+                    errorMessage = error.localizedDescription
+                    showingErrorAlert = true
+                }
+            }
+        }
     }
     
     private func handleRootLevelDrop(providers: [NSItemProvider]) -> Bool {
@@ -590,6 +575,28 @@ struct PlaylistSidebar: View {
     }
     
 
+}
+
+/// Text read from several drop providers, kept in provider order.
+private final class DroppedTexts: @unchecked Sendable {
+    private let lock = NSLock()
+    private var texts: [String?]
+
+    init(count: Int) {
+        texts = Array(repeating: nil, count: count)
+    }
+
+    func set(_ index: Int, _ text: String?) {
+        lock.lock()
+        texts[index] = text
+        lock.unlock()
+    }
+
+    func inOrder() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return texts.compactMap { $0 }
+    }
 }
 
 struct CreatePlaylistSheet: View {

@@ -1,79 +1,92 @@
 import SwiftUI
 
+/// Five-star rating used in table rows.
+///
+/// Cheap to create and update: the stars are drawn in one `Canvas` pass from a plain `rating`
+/// value, and a single hover tracker and a single tap on the container replace five buttons
+/// with their own hover handlers. Clicking a star sets the rating in one click.
+/// `metadataManager` is deliberately not observed: the table passes the current
+/// (optimistic) rating in, so only rows whose rating changed are redrawn.
 struct InteractiveStarRating_New: View {
     let trackId: Int
-    @ObservedObject var metadataManager: TrackMetadataManager
-    
+    let rating: Int
+    let metadataManager: TrackMetadataManager
+
+    /// Star under the pointer (1...5), or 0 when the pointer is not over the stars.
     @State private var hoveredStar: Int = 0
-    @State private var isHovering: Bool = false
-    
+
+    private static let starCount = 5
+    private static let starSize: CGFloat = 14
+    private static let starSpacing: CGFloat = 2
+    private static let hoverScale: CGFloat = 1.1
+    private static let starsWidth = CGFloat(starCount) * starSize + CGFloat(starCount - 1) * starSpacing
+
     var body: some View {
-        let currentRating = metadataManager.getTrack(id: trackId)?.rating ?? 0
-        HStack(spacing: 2) {
-            ForEach(1...5, id: \.self) { star in
-                starButton(for: star, currentRating: currentRating)
+        let rating = self.rating
+        let hoveredStar = self.hoveredStar
+        Canvas { context, _ in
+            let filled = context.resolve(Image(systemName: "star.fill"))
+            let empty = context.resolve(Image(systemName: "star"))
+            let scale = max(context.environment.displayScale, 1)
+            // Like an `Image` view, put each symbol's origin on a device pixel.
+            func snapped(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
+            for star in 1...Self.starCount {
+                let isHovered = hoveredStar >= star
+                var image = (isHovered || star <= rating) ? filled : empty
+                image.shading = .color(isHovered ? .orange : (star <= rating ? .yellow : .gray))
+                let slotX = CGFloat(star - 1) * (Self.starSize + Self.starSpacing)
+                let size = image.size
+                let origin = CGPoint(
+                    x: snapped(slotX + (Self.starSize - size.width) / 2),
+                    y: snapped((Self.starSize - size.height) / 2)
+                )
+                if isHovered {
+                    var scaled = context
+                    scaled.translateBy(x: origin.x + size.width / 2, y: origin.y + size.height / 2)
+                    scaled.scaleBy(x: Self.hoverScale, y: Self.hoverScale)
+                    scaled.draw(image, at: .zero, anchor: .center)
+                } else {
+                    context.draw(image, at: origin, anchor: .topLeading)
+                }
             }
         }
+        .font(.caption)
+        .frame(width: Self.starsWidth, height: Self.starSize)
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let location):
+                let star = Self.star(at: location.x)
+                if self.hoveredStar != star { self.hoveredStar = star }
+            case .ended:
+                if self.hoveredStar != 0 { self.hoveredStar = 0 }
+            }
+        }
+        .gesture(
+            SpatialTapGesture().onEnded { value in
+                metadataManager.updateRating(for: trackId, rating: Self.star(at: value.location.x))
+            }
+        )
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .background(
-            RoundedRectangle(cornerRadius: 4)
-                .fill(Color.clear)
-                .onHover { hovering in
-                    if !hovering {
-                        isHovering = false
-                        hoveredStar = 0
-                    }
-                }
-        )
-    }
-    
-    @ViewBuilder
-    private func starButton(for star: Int, currentRating: Int) -> some View {
-        // Use Button instead of Image + onTapGesture for better click handling
-        Button(action: {
-            metadataManager.updateRating(for: trackId, rating: star)
-        }) {
-            Image(systemName: starName(for: star, currentRating: currentRating))
-                .foregroundColor(starColor(for: star, currentRating: currentRating))
-                .font(.caption)
-        }
-        .buttonStyle(.plain)
-        .frame(width: 14, height: 14)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            if hovering {
-                hoveredStar = star
-                isHovering = true
-            } else {
-                if hoveredStar == star {
-                    isHovering = false
-                    hoveredStar = 0
-                }
+        .accessibilityElement()
+        .accessibilityLabel("Rating")
+        .accessibilityValue("\(rating) of \(Self.starCount) stars")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment:
+                metadataManager.updateRating(for: trackId, rating: min(Self.starCount, rating + 1))
+            case .decrement:
+                metadataManager.updateRating(for: trackId, rating: max(0, rating - 1))
+            @unknown default:
+                break
             }
         }
-        .scaleEffect(isHovering && hoveredStar >= star ? 1.1 : 1.0)
-        .animation(.easeInOut(duration: 0.1), value: isHovering)
     }
-    
-    private func starName(for star: Int, currentRating: Int) -> String {
-        if isHovering && hoveredStar >= star {
-            return "star.fill"
-        } else if star <= currentRating {
-            return "star.fill"
-        } else {
-            return "star"
-        }
-    }
-    
-    private func starColor(for star: Int, currentRating: Int) -> Color {
-        if isHovering && hoveredStar >= star {
-            return .orange
-        } else if star <= currentRating {
-            return .yellow
-        } else {
-            return .gray
-        }
+
+    /// Star (1...5) at horizontal position `x` in the stars' own coordinates.
+    private static func star(at x: CGFloat) -> Int {
+        let index = Int((x / (starSize + starSpacing)).rounded(.down)) + 1
+        return min(max(index, 1), starCount)
     }
 }

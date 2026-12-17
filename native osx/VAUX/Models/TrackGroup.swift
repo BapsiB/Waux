@@ -119,10 +119,15 @@ enum TrackDisplayItem: Identifiable, Equatable {
         case .individual(let track):
             return "track_\(track.id ?? -1)"
         case .container(let groupedTrack):
-            return "group_\(groupedTrack.group.id)"
+            return Self.containerId(groupId: groupedTrack.group.id)
         case .groupMember(let track, let groupId):
             return "member_\(groupId)_\(track.id ?? -1)"
         }
+    }
+
+    /// `id` of the container row for the group `groupId`.
+    static func containerId(groupId: String) -> String {
+        "group_\(groupId)"
     }
     
     var track: Track {

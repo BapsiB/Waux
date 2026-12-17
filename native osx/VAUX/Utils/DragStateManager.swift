@@ -28,6 +28,8 @@ final class DragStateManager: ObservableObject {
     }
     
     func beginTrackDrag() {
+        // Called on every mouse-down in the track tables: don't republish an unchanged state.
+        guard currentDrag != .track else { return }
         log("beginTrackDrag()")
         currentDrag = .track
     }

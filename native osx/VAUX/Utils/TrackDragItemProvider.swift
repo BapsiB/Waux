@@ -1,5 +1,10 @@
 import Foundation
 
+/// Drag payloads for table rows.
+///
+/// Rows are dragged natively by the table (`TableRow.itemProvider`): AppKit asks every selected
+/// row for its own item, so each provider carries one row. AppKit also asks on plain mouse-down,
+/// so building a provider must stay cheap.
 enum TrackDragItemProvider {
     /// Registers `public.file-url` for each existing local file (so Finder and DAWs accept the drop)
     /// and `public.plainText` with newline-separated paths for in-app targets (e.g. playlists).
@@ -20,10 +25,27 @@ enum TrackDragItemProvider {
             _ = provider.registerObject(url as NSURL, visibility: .all)
         }
 
+        markTrackDrag()
+        return provider
+    }
+
+    /// In-app only payload (newline-separated paths), resolved when a drop target reads it,
+    /// so a folder row does not walk its whole subtree on every click.
+    static func makeLazyPathList(_ paths: @escaping () -> [String]) -> NSItemProvider {
+        let provider = NSItemProvider()
+        provider.registerObject(ofClass: NSString.self, visibility: .all) { completion in
+            completion(paths().filter { !$0.isEmpty }.joined(separator: "\n") as NSString, nil)
+            return nil
+        }
+        markTrackDrag()
+        return provider
+    }
+
+    /// Playlist drop targets refuse "organizational" drags (playlists, folders); a stale state
+    /// from a cancelled sidebar drag must not block a track drop.
+    private static func markTrackDrag() {
         Task { @MainActor in
             DragStateManager.shared.beginTrackDrag()
         }
-
-        return provider
     }
 }

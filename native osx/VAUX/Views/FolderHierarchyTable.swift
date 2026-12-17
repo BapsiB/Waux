@@ -4,14 +4,10 @@ import AppKit
 
 private let folderHierarchyIndentPerDepth: CGFloat = 16
 private let folderHierarchyWaveformMinInner: CGFloat = 48
-/// Second click on the same folder row within this window toggles expand/collapse (after first click selected the row).
-private let folderOpenSecondTapInterval: TimeInterval = 0.35
 
 struct FolderHierarchyTable: View {
     let rows: [FolderHierarchyTableRow]
     @Binding var selectedRowIds: Set<String>
-    /// Tracks last single tap on a folder row for select-then-open-within-interval.
-    @State private var folderSequentialTap: (rowId: String, at: Date)?
     @Binding var sortOrder: [KeyPathComparator<FolderHierarchyTableRow>]
     @Binding var visibleColumns: Set<TrackColumn>
     @Binding var columnWidths: [TrackColumn: CGFloat]
@@ -22,17 +18,14 @@ struct FolderHierarchyTable: View {
     let waveformServiceHolder: WaveformServiceHolder
     let collectionService: CollectionService
     @ObservedObject var folderManager: FolderHierarchyManager
-    let onDoubleClickTrack: (Track) -> Void
     let onColumnWidthChange: () -> Void
     let onKeyPressBackspace: () -> Void
 
     var body: some View {
-        Table(rows, selection: $selectedRowIds, sortOrder: $sortOrder) {
-            TableColumn("⚙︎") { (row: FolderHierarchyTableRow) in
-                dragHandle(for: row)
-            }
-            .width(24)
-
+        // Rows are selected, double-clicked and dragged by the table itself (see
+        // `FolderHierarchySelectionView` for double-click and click-to-edit); cells only keep
+        // gestures for their own controls (chevron, stars, tags, waveform).
+        Table(of: FolderHierarchyTableRow.self, selection: $selectedRowIds, sortOrder: $sortOrder) {
             TableColumn("Waveform", value: \.waveformPointCount) { row in
                 waveformCell(for: row)
             }
@@ -77,6 +70,8 @@ struct FolderHierarchyTable: View {
                 tagsCell(for: row)
             }
             .width(min: 120, ideal: columnWidths[.generalTags] ?? 200, max: 600)
+        } rows: {
+            FolderHierarchyTableRows(items: rows)
         }
         .tableStyle(.bordered)
         .focusable()
@@ -94,7 +89,7 @@ struct FolderHierarchyTable: View {
         }
     }
 
-    /// Chevron only: toggle expand/collapse when the folder has children; selection matches `handleFolderRowTap` (⌘ / ⇧).
+    /// Chevron only: toggle expand/collapse when the folder has children; ⌘ toggles the row in the selection.
     private func handleFolderDisclosureTap(row: FolderHierarchyTableRow, folder: FolderNode) {
         let rowId = row.id
         let flags = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -105,7 +100,6 @@ struct FolderHierarchyTable: View {
             } else {
                 selectedRowIds.insert(rowId)
             }
-            folderSequentialTap = nil
             if folder.hasChildren {
                 folderManager.toggleExpansion(for: folder.path)
             }
@@ -114,7 +108,6 @@ struct FolderHierarchyTable: View {
 
         if flags.contains(.shift) {
             selectedRowIds = [rowId]
-            folderSequentialTap = nil
             if folder.hasChildren {
                 folderManager.toggleExpansion(for: folder.path)
             }
@@ -122,46 +115,9 @@ struct FolderHierarchyTable: View {
         }
 
         selectedRowIds = [rowId]
-        folderSequentialTap = nil
         if folder.hasChildren {
             folderManager.toggleExpansion(for: folder.path)
         }
-    }
-
-    /// Single click anywhere on a folder row: select (respecting ⌘ for multi-select). A second click on the same row within `folderOpenSecondTapInterval` toggles expansion.
-    private func handleFolderRowTap(row: FolderHierarchyTableRow, folder: FolderNode) {
-        let rowId = row.id
-        let flags = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
-
-        if flags.contains(.command) {
-            if selectedRowIds.contains(rowId) {
-                selectedRowIds.remove(rowId)
-            } else {
-                selectedRowIds.insert(rowId)
-            }
-            folderSequentialTap = nil
-            return
-        }
-
-        if flags.contains(.shift) {
-            selectedRowIds = [rowId]
-            folderSequentialTap = nil
-            return
-        }
-
-        let now = Date()
-        if let prev = folderSequentialTap,
-           prev.rowId == rowId,
-           now.timeIntervalSince(prev.at) < folderOpenSecondTapInterval {
-            if folder.hasChildren {
-                folderManager.toggleExpansion(for: folder.path)
-            }
-            folderSequentialTap = nil
-            return
-        }
-
-        selectedRowIds = [rowId]
-        folderSequentialTap = (rowId, now)
     }
 
     // MARK: - Cells
@@ -176,8 +132,6 @@ struct FolderHierarchyTable: View {
             HStack(spacing: 6) {
                 Color.clear
                     .frame(width: CGFloat(row.depth) * folderHierarchyIndentPerDepth)
-                    .contentShape(Rectangle())
-                    .onTapGesture { handleFolderRowTap(row: row, folder: folder) }
 
                 if folder.hasChildren {
                     Image(systemName: folderManager.isExpanded(folder.path) ? "chevron.down" : "chevron.right")
@@ -190,8 +144,6 @@ struct FolderHierarchyTable: View {
                 } else {
                     Color.clear
                         .frame(width: 14, height: 14)
-                        .contentShape(Rectangle())
-                        .onTapGesture { handleFolderRowTap(row: row, folder: folder) }
                 }
 
                 HStack(spacing: 6) {
@@ -203,7 +155,6 @@ struct FolderHierarchyTable: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
                 .help(folder.displayName)
-                .onTapGesture { handleFolderRowTap(row: row, folder: folder) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -249,18 +200,15 @@ struct FolderHierarchyTable: View {
             }
             .padding(.vertical, 2)
             .background(rowBackground(for: row))
-            .contentShape(Rectangle())
-            .onTapGesture { handleFolderRowTap(row: row, folder: folder) }
 
         case .track(let track):
             if let tid = track.id {
                 EditableTrackCell(
                     text: track.title,
-                    track: track,
+                    trackId: track.id,
                     property: "title",
                     isSelected: selectedRowIds.contains(row.id),
-                    metadataManager: metadataManager,
-                    onDoubleClick: onDoubleClickTrack
+                    metadataManager: metadataManager
                 )
                 .padding(.vertical, 2)
                 .background(rowBackground(for: row))
@@ -271,21 +219,18 @@ struct FolderHierarchyTable: View {
     @ViewBuilder
     private func artistCell(for row: FolderHierarchyTableRow) -> some View {
         switch row.kind {
-        case .folder(let folder):
+        case .folder:
             Text("—")
                 .foregroundColor(.secondary)
                 .font(.caption)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture { handleFolderRowTap(row: row, folder: folder) }
         case .track(let track):
             EditableTrackCell(
                 text: track.artist,
-                track: track,
+                trackId: track.id,
                 property: "artist",
                 isSelected: selectedRowIds.contains(row.id),
-                metadataManager: metadataManager,
-                onDoubleClick: onDoubleClickTrack
+                metadataManager: metadataManager
             )
             .padding(.vertical, 2)
             .background(rowBackground(for: row))
@@ -295,21 +240,18 @@ struct FolderHierarchyTable: View {
     @ViewBuilder
     private func albumCell(for row: FolderHierarchyTableRow) -> some View {
         switch row.kind {
-        case .folder(let folder):
+        case .folder:
             Text("—")
                 .foregroundColor(.secondary)
                 .font(.caption)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture { handleFolderRowTap(row: row, folder: folder) }
         case .track(let track):
             EditableTrackCell(
                 text: track.album,
-                track: track,
+                trackId: track.id,
                 property: "album",
                 isSelected: selectedRowIds.contains(row.id),
-                metadataManager: metadataManager,
-                onDoubleClick: onDoubleClickTrack
+                metadataManager: metadataManager
             )
             .padding(.vertical, 2)
             .background(rowBackground(for: row))
@@ -319,11 +261,9 @@ struct FolderHierarchyTable: View {
     @ViewBuilder
     private func durationCell(for row: FolderHierarchyTableRow) -> some View {
         switch row.kind {
-        case .folder(let folder):
+        case .folder:
             Text("")
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture { handleFolderRowTap(row: row, folder: folder) }
         case .track(let track):
             Text(track.formattedDuration)
                 .padding(.vertical, 2)
@@ -334,17 +274,16 @@ struct FolderHierarchyTable: View {
     @ViewBuilder
     private func ratingCell(for row: FolderHierarchyTableRow) -> some View {
         switch row.kind {
-        case .folder(let folder):
+        case .folder:
             Text("—")
                 .foregroundColor(.secondary)
                 .font(.caption)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture { handleFolderRowTap(row: row, folder: folder) }
         case .track(let track):
             if let trackId = track.id {
                 InteractiveStarRating_New(
                     trackId: trackId,
+                    rating: metadataManager.getTrack(id: trackId)?.rating ?? track.rating,
                     metadataManager: metadataManager
                 )
                 .padding(.vertical, 2)
@@ -356,13 +295,11 @@ struct FolderHierarchyTable: View {
     @ViewBuilder
     private func dateAddedCell(for row: FolderHierarchyTableRow) -> some View {
         switch row.kind {
-        case .folder(let folder):
+        case .folder:
             Text("—")
                 .foregroundColor(.secondary)
                 .font(.caption)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture { handleFolderRowTap(row: row, folder: folder) }
         case .track(let track):
             Text(track.formattedDateAdded)
                 .padding(.vertical, 2)
@@ -373,21 +310,18 @@ struct FolderHierarchyTable: View {
     @ViewBuilder
     private func composerCell(for row: FolderHierarchyTableRow) -> some View {
         switch row.kind {
-        case .folder(let folder):
+        case .folder:
             Text("—")
                 .foregroundColor(.secondary)
                 .font(.caption)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture { handleFolderRowTap(row: row, folder: folder) }
         case .track(let track):
             EditableTrackCell(
                 text: track.composerText,
-                track: track,
+                trackId: track.id,
                 property: "composer",
                 isSelected: selectedRowIds.contains(row.id),
-                metadataManager: metadataManager,
-                onDoubleClick: onDoubleClickTrack
+                metadataManager: metadataManager
             )
             .padding(.vertical, 2)
             .background(rowBackground(for: row))
@@ -397,17 +331,16 @@ struct FolderHierarchyTable: View {
     @ViewBuilder
     private func tagsCell(for row: FolderHierarchyTableRow) -> some View {
         switch row.kind {
-        case .folder(let folder):
+        case .folder:
             Text("—")
                 .foregroundColor(.secondary)
                 .font(.caption)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture { handleFolderRowTap(row: row, folder: folder) }
         case .track(let track):
             if let trackId = track.id {
                 InteractiveTagsView_New(
                     trackId: trackId,
+                    tags: metadataManager.getTrack(id: trackId)?.generalTags ?? track.generalTags,
                     metadataManager: metadataManager,
                     isTextFieldFocused: $isTextFieldFocused
                 )
@@ -421,134 +354,29 @@ struct FolderHierarchyTable: View {
         guard selectedRowIds.contains(row.id) else { return Color.clear }
         return AppStyle.secondaryColor.opacity(0.1)
     }
+}
 
-    // MARK: - Drag handle
+/// `FolderHierarchyTable`'s rows, each draggable. Its own `Equatable` type so playback ticks and
+/// selection changes (which re-run the table's body) don't re-diff every row's `.itemProvider`.
+struct FolderHierarchyTableRows: TableRowContent, Equatable {
+    let items: [FolderHierarchyTableRow]
 
-    @ViewBuilder
-    private func dragHandle(for row: FolderHierarchyTableRow) -> some View {
+    var tableRowBody: some TableRowContent<FolderHierarchyTableRow> {
+        ForEach(items) { row in
+            TableRow(row)
+                .itemProvider { Self.dragItemProvider(for: row) }
+        }
+    }
+
+    /// Drag item for one row. The table calls this for every selected row when a drag starts
+    /// (and on mouse-down), so it stays cheap: a folder row's paths are listed only on drop.
+    private static func dragItemProvider(for row: FolderHierarchyTableRow) -> NSItemProvider? {
         switch row.kind {
         case .folder(let folder):
-            Image(systemName: "folder")
-                .foregroundColor(.secondary)
-                .font(.caption)
-                .frame(width: 16, height: 16)
-                .contentShape(Rectangle())
-                .help(folder.displayName)
-                .onDrag {
-                    let paths = folder.allTracks.map { $0.path }
-                    let payload = paths.joined(separator: "\n")
-                    return NSItemProvider(object: payload as NSString)
-                }
-                .simultaneousGesture(
-                    TapGesture().onEnded {
-                        handleFolderRowTap(row: row, folder: folder)
-                    }
-                )
+            // In-app only (playlists), as before: no file URLs for a whole folder tree.
+            return TrackDragItemProvider.makeLazyPathList { folder.allTracks.map(\.path) }
         case .track(let track):
-            if #available(macOS 13.0, *) {
-                Image(systemName: "line.3.horizontal")
-                    .foregroundColor(.secondary)
-                    .font(.caption)
-                    .frame(width: 16, height: 16)
-                    .contentShape(Rectangle())
-                    .help(track.displayTitle)
-                    .onDrag({
-                        TrackDragItemProvider.make(for: tracksForDrag(from: track))
-                    }, preview: {
-                        dragPreview(for: track)
-                    })
-                    .onHover { hovering in
-                        if hovering {
-                            Task { @MainActor in
-                                DragStateManager.shared.beginTrackDrag()
-                            }
-                        }
-                    }
-                    .contextMenu {
-                        columnVisibilityMenu()
-                    }
-            } else {
-                Image(systemName: "line.3.horizontal")
-                    .foregroundColor(.secondary)
-                    .font(.caption)
-                    .frame(width: 16, height: 16)
-                    .contentShape(Rectangle())
-                    .help(track.displayTitle)
-                    .onDrag {
-                        TrackDragItemProvider.make(for: tracksForDrag(from: track))
-                    }
-                    .contextMenu {
-                        columnVisibilityMenu()
-                    }
-            }
+            return TrackDragItemProvider.make(for: [track])
         }
-    }
-
-    @ViewBuilder
-    private func columnVisibilityMenu() -> some View {
-        ForEach(TrackColumn.allCases, id: \.self) { column in
-            Button {
-                if visibleColumns.contains(column) {
-                    if column != .title && column != .waveformData && visibleColumns.count > 2 {
-                        visibleColumns.remove(column)
-                    }
-                } else {
-                    visibleColumns.insert(column)
-                }
-            } label: {
-                HStack {
-                    Text(column.displayName)
-                    Spacer()
-                    if visibleColumns.contains(column) {
-                        Image(systemName: "checkmark")
-                    }
-                }
-            }
-            .disabled(column == .title || column == .waveformData)
-        }
-        Divider()
-        Button("Show All Columns") {
-            visibleColumns = Set(TrackColumn.allCases)
-        }
-        Button("Show Default Columns") {
-            visibleColumns = [.waveformData, .title, .artist, .album, .duration, .rating, .generalTags, .type, .dateAdded]
-        }
-    }
-
-    private func tracksForDrag(from track: Track) -> [Track] {
-        let selectedTrackRows = rows.filter { row in
-            guard case .track = row.kind else { return false }
-            return selectedRowIds.contains(row.id)
-        }
-        let selectedIds = Set(selectedTrackRows.compactMap { $0.track?.id })
-        if let tid = track.id, selectedIds.contains(tid), !selectedIds.isEmpty {
-            return rows.compactMap { r in
-                guard case .track(let t) = r.kind else { return nil }
-                guard let id = t.id, selectedIds.contains(id) else { return nil }
-                return t
-            }
-        }
-        return [track]
-    }
-
-    @available(macOS 13.0, *)
-    @ViewBuilder
-    private func dragPreview(for track: Track) -> some View {
-        let tracks = tracksForDrag(from: track)
-        HStack(spacing: 8) {
-            Image(systemName: "music.note")
-                .font(.title2)
-                .foregroundColor(.primary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(tracks.count > 1 ? "\(tracks.count) tracks" : track.displayTitle)
-                    .font(.caption)
-                    .fontWeight(.medium)
-            }
-        }
-        .padding(8)
-        .background(.regularMaterial)
-        .cornerRadius(8)
-        .shadow(radius: 2)
-        .frame(minWidth: 160, minHeight: 60)
     }
 }

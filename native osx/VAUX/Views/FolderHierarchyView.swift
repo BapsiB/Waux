@@ -71,12 +71,6 @@ struct FolderHierarchyView: View {
             waveformServiceHolder: waveformServiceHolder,
             collectionService: collectionService,
             folderManager: folderManager,
-            onDoubleClickTrack: { track in
-                Task {
-                    _ = await audioService.loadTrack(track)
-                    audioService.play()
-                }
-            },
             onColumnWidthChange: saveColumnWidths,
             onKeyPressBackspace: {
                 let tracks = selectedTracksFromRows()
@@ -90,6 +84,19 @@ struct FolderHierarchyView: View {
             FolderHierarchyTableSelectionHandler(
                 selectedRowIds: $selectedRowIds,
                 rows: flatRows,
+                onRowDoubleClick: { row in
+                    switch row.kind {
+                    case .folder(let folder):
+                        if folder.hasChildren {
+                            folderManager.toggleExpansion(for: folder.path)
+                        }
+                    case .track(let track):
+                        Task {
+                            _ = await audioService.loadTrack(track)
+                            audioService.play()
+                        }
+                    }
+                },
                 onKeyPressA: {
                     selectedRowIds = Set(flatRows.map(\.id))
                 },
@@ -349,6 +356,7 @@ struct FolderHierarchyView: View {
 private struct FolderHierarchyTableSelectionHandler: NSViewRepresentable {
     @Binding var selectedRowIds: Set<String>
     let rows: [FolderHierarchyTableRow]
+    let onRowDoubleClick: (FolderHierarchyTableRow) -> Void
     let onKeyPressA: () -> Void
     let onKeyPressSpace: () -> Void
     let onKeyPressBackspace: () -> Void
@@ -359,6 +367,7 @@ private struct FolderHierarchyTableSelectionHandler: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         let view = FolderHierarchySelectionView(selectedRowIds: $selectedRowIds)
         view.rows = rows
+        view.onRowDoubleClick = onRowDoubleClick
         view.onKeyPressA = onKeyPressA
         view.onKeyPressSpace = onKeyPressSpace
         view.onKeyPressBackspace = onKeyPressBackspace
@@ -371,6 +380,7 @@ private struct FolderHierarchyTableSelectionHandler: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         if let v = nsView as? FolderHierarchySelectionView {
             v.rows = rows
+            v.onRowDoubleClick = onRowDoubleClick
             v.onKeyPressA = onKeyPressA
             v.onKeyPressSpace = onKeyPressSpace
             v.onKeyPressBackspace = onKeyPressBackspace
@@ -388,6 +398,7 @@ private struct FolderHierarchyTableSelectionHandler: NSViewRepresentable {
 private final class FolderHierarchySelectionView: NSView {
     var selectedRowIds: Binding<Set<String>>
     var rows: [FolderHierarchyTableRow] = []
+    var onRowDoubleClick: ((FolderHierarchyTableRow) -> Void)?
     var onKeyPressA: (() -> Void)?
     var onKeyPressSpace: (() -> Void)?
     var onKeyPressBackspace: (() -> Void)?
@@ -483,7 +494,7 @@ private final class FolderHierarchySelectionView: NSView {
         guard let window = self.window, window == event.window else { return event }
         let firstResponder = window.firstResponder
         let isEditing = firstResponder is NSTextView || firstResponder is NSTextField
-        guard isEditing else { return event }
+        guard isEditing else { return handleRowMouseDown(event, in: window) }
         guard let tableView = findTableView(in: window.contentView) else { return event }
         let locationInTable = tableView.convert(event.locationInWindow, from: nil)
         guard tableView.bounds.contains(locationInTable) else { return event }
@@ -498,6 +509,34 @@ private final class FolderHierarchySelectionView: NSView {
             }
             tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             return nil
+        }
+        return event
+    }
+
+    /// Clicks outside an active editor. Cells don't take clicks (so whole rows drag), so the table
+    /// selects rows itself; this adds double-click (play a track, open or close a folder) and
+    /// click-to-edit on an already selected title / artist / album / composer cell.
+    private func handleRowMouseDown(_ event: NSEvent, in window: NSWindow) -> NSEvent? {
+        guard let tableView = findTableView(in: window.contentView) else { return event }
+        if event.clickCount == 2,
+           window.contentView?.hitTest(event.locationInWindow)?.isDescendant(of: tableView) == true {
+            let row = tableView.row(at: tableView.convert(event.locationInWindow, from: nil))
+            if row >= 0, row < rows.count {
+                let clicked = rows[row]
+                if let trackId = clicked.track?.id {
+                    InlineEditClickTracker.shared.cancel(trackId: trackId)
+                }
+                DispatchQueue.main.async { [weak self] in
+                    self?.onRowDoubleClick?(clicked)
+                }
+                return nil
+            }
+        }
+        if let (row, property) = InlineEditClickTracker.editableCellPress(event, in: tableView, window: window),
+           row < rows.count,
+           selectedRowIds.wrappedValue.contains(rows[row].id),
+           let trackId = rows[row].track?.id {
+            InlineEditClickTracker.shared.pressOnSelectedCell(.init(trackId: trackId, property: property))
         }
         return event
     }
