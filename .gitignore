@@ -1,2 +1,22 @@
+# macOS
+.DS_Store
+*~lock~
+
+# Google Drive sync temp files
 .tmp.drivedownload**
 .tmp.driveupload**
+
+# Xcode build output and per-user state
+build/
+DerivedData*/
+.derivedData/
+xcuserdata/
+*.xcuserstate
+
+# Editors / tools
+.vscode/
+.cursor/
+.idea/
+
+# Generated app icons (see native osx/update_app_icon.sh)
+icon_output/
