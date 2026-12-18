@@ -263,19 +263,27 @@ struct Track: Identifiable, Codable, Comparable, Equatable, Hashable {
     }
     
     // MARK: - Update Helper
+    /// A copy with the given fields replaced. For an optional field (album artist, composer,
+    /// genre, year, track/disc number, BPM), `NSNull()` or an empty string clears it.
     func withUpdates(_ updates: [String: Any]) -> Track {
+        func optional<T>(_ key: String, _ current: T?) -> T? {
+            guard let value = updates[key] else { return current }
+            if value is NSNull { return nil }
+            if let text = value as? String, text.isEmpty { return nil }
+            return value as? T ?? current
+        }
         return Track(
             id: self.id,
             title: updates["title"] as? String ?? self.title,
             artist: updates["artist"] as? String ?? self.artist,
             album: updates["album"] as? String ?? self.album,
-            albumArtist: updates["albumArtist"] as? String ?? self.albumArtist,
-            composer: updates["composer"] as? String ?? self.composer,
-            genre: updates["genre"] as? String ?? self.genre,
-            year: updates["year"] as? Int ?? self.year,
-            trackNumber: updates["trackNumber"] as? Int ?? self.trackNumber,
-            discNumber: updates["discNumber"] as? Int ?? self.discNumber,
-            bpm: updates["bpm"] as? Int ?? self.bpm,
+            albumArtist: optional("albumArtist", self.albumArtist),
+            composer: optional("composer", self.composer),
+            genre: optional("genre", self.genre),
+            year: optional("year", self.year),
+            trackNumber: optional("trackNumber", self.trackNumber),
+            discNumber: optional("discNumber", self.discNumber),
+            bpm: optional("bpm", self.bpm),
             path: self.path,
             isUrl: self.isUrl,
             duration: self.duration,

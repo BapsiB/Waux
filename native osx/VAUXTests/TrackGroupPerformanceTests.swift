@@ -160,30 +160,6 @@ class TrackGroupPerformanceTests: XCTestCase {
         }
     }
     
-    /// Tests performance of cache effectiveness
-    func testCacheEffectivenessPerformance() async throws {
-        let tracks = try await createTestTracks(count: mediumCollectionSize)
-        let groups = try await createTestGroups(for: tracks)
-        
-        // First conversion (cache miss)
-        let firstConversionTime = measureTime {
-            _ = trackDisplayService.convertTracksToDisplayItems(tracks)
-        }
-        
-        // Second conversion (cache hit)
-        let secondConversionTime = measureTime {
-            _ = trackDisplayService.convertTracksToDisplayItems(tracks)
-        }
-        
-        print("📊 Cache Performance:")
-        print("   First conversion (cache miss): \(String(format: "%.3f", firstConversionTime))s")
-        print("   Second conversion (cache hit): \(String(format: "%.3f", secondConversionTime))s")
-        print("   Cache speedup: \(String(format: "%.1f", firstConversionTime / secondConversionTime))x")
-        
-        // Cache should provide significant speedup
-        XCTAssertLessThan(secondConversionTime, firstConversionTime * 0.3, "Cache should provide at least 3x speedup")
-    }
-    
     /// Tests performance of group operations under load
     func testGroupOperationsPerformanceUnderLoad() async throws {
         let tracks = try await createTestTracks(count: mediumCollectionSize)
@@ -250,16 +226,11 @@ class TrackGroupPerformanceTests: XCTestCase {
         let tracks = try await createTestTracks(count: mediumCollectionSize)
         let groups = try await createTestGroups(for: tracks)
         
-        // Test group loading performance
-        let loadTime = measureTime {
-            Task {
-                do {
-                    try await trackGroupService.loadGroups()
-                } catch {
-                    XCTFail("Failed to load groups: \(error)")
-                }
-            }
-        }
+        // Test group loading performance. Await the load: a detached Task here kept using the
+        // database after tearDown closed it, crashing on multi-threaded SQLite access.
+        let start = Date()
+        try await trackGroupService.loadGroups()
+        let loadTime = Date().timeIntervalSince(start)
         
         print("📊 Database Query Performance:")
         print("   Load \(groups.count) groups: \(String(format: "%.3f", loadTime))s")

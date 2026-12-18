@@ -24,6 +24,7 @@ struct FolderHierarchyView: View {
     @State private var tracksToDelete: [Track] = []
     @State private var hasLoadedPreferences = false
     @FocusState private var isTextFieldFocused: Bool
+    @State private var tableLocator = TrackTableLocator()
 
     private let visibleColumnsDefaultsKey = "FolderHierarchyView.visibleColumns"
     private let columnWidthsDefaultsKey = "FolderHierarchyView.columnWidths"
@@ -45,21 +46,19 @@ struct FolderHierarchyView: View {
         self._metadataManager = StateObject(wrappedValue: TrackMetadataManager(collectionService: collectionService))
     }
 
-    private var sortedRoots: [FolderNode] {
-        FolderHierarchySorter.sortedTree(folderManager.rootFolders, sortOrder: sortOrder)
+    /// Visible rows, memoized by the manager (collapsed folders are not sorted or visited).
+    private var flatRows: [FolderHierarchyTableRow] {
+        folderManager.visibleRows(sortOrder: sortOrder, query: searchService.query)
     }
 
-    private var flatRows: [FolderHierarchyTableRow] {
-        FolderHierarchyFlatten.visibleRows(
-            sortedRoots: sortedRoots,
-            folderManager: folderManager,
-            searchService: searchService
-        )
+    private var rootPath: String? {
+        collectionService.getRootFolders().first
     }
 
     var body: some View {
+        let rows = flatRows
         FolderHierarchyTable(
-            rows: flatRows,
+            rows: rows,
             selectedRowIds: $selectedRowIds,
             sortOrder: $sortOrder,
             visibleColumns: $visibleColumns,
@@ -85,7 +84,8 @@ struct FolderHierarchyView: View {
         .background(
             FolderHierarchyTableSelectionHandler(
                 selectedRowIds: $selectedRowIds,
-                rows: flatRows,
+                rows: rows,
+                locator: tableLocator,
                 onRowDoubleClick: { row in
                     switch row.kind {
                     case .folder(let folder):
@@ -124,13 +124,18 @@ struct FolderHierarchyView: View {
             )
         )
         .onAppear {
-            let rootPath = collectionService.getRootFolders().first
-            folderManager.buildHierarchy(from: collectionService.tracks, rootPath: rootPath)
+            folderManager.rebuildHierarchyIfNeeded(from: collectionService.tracks, rootPath: rootPath)
+            restoreTableState()
         }
-        .onChange(of: collectionService.tracks) { _ in
-            let rootPath = collectionService.getRootFolders().first
-            folderManager.buildHierarchy(from: collectionService.tracks, rootPath: rootPath)
-            pruneSelection()
+        .onDisappear {
+            saveTableState()
+        }
+        .onChange(of: collectionService.tracks) { _, tracks in
+            folderManager.rebuildHierarchyIfNeeded(from: tracks, rootPath: rootPath)
+        }
+        .onReceive(folderManager.$rootFolders.dropFirst()) { _ in
+            // After the (background) rebuild is applied.
+            DispatchQueue.main.async { pruneSelection() }
         }
         .onChange(of: selectedRowIds) { newIds in
             syncLegacySelection(from: newIds)
@@ -203,6 +208,35 @@ struct FolderHierarchyView: View {
         guard folderManager.isExpanded(folder.path) else { return false }
         folderManager.toggleExpansion(for: folder.path)
         return true
+    }
+
+    /// Kept by the manager while the list layout is shown.
+    private func saveTableState() {
+        folderManager.savedSelection = selectedRowIds
+        folderManager.savedTopRowId = nil
+        guard let table = tableLocator.tableView, let clip = table.enclosingScrollView?.contentView else { return }
+        let rows = flatRows
+        let topY = clip.bounds.minY + clip.contentInsets.top
+        let top = table.row(at: NSPoint(x: 0, y: max(0, topY)))
+        if top >= 0, top < rows.count {
+            folderManager.savedTopRowId = rows[top].id
+            folderManager.savedTopRowOffset = topY - table.rect(ofRow: top).minY
+        }
+    }
+
+    private func restoreTableState() {
+        let rows = flatRows
+        let rowIds = Set(rows.map(\.id))
+        selectedRowIds = folderManager.savedSelection.filter(rowIds.contains)
+        guard let topId = folderManager.savedTopRowId, let topRow = rows.firstIndex(where: { $0.id == topId }) else { return }
+        let offset = folderManager.savedTopRowOffset
+        DispatchQueue.main.async { [tableLocator] in
+            guard let table = tableLocator.tableView, topRow < table.numberOfRows,
+                  let clip = table.enclosingScrollView?.contentView else { return }
+            let topY = table.rect(ofRow: topRow).minY + offset
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: topY - clip.contentInsets.top))
+            table.enclosingScrollView?.reflectScrolledClipView(clip)
+        }
     }
 
     private func pruneSelection() {
@@ -358,6 +392,7 @@ struct FolderHierarchyView: View {
 private struct FolderHierarchyTableSelectionHandler: NSViewRepresentable {
     @Binding var selectedRowIds: Set<String>
     let rows: [FolderHierarchyTableRow]
+    var locator: TrackTableLocator? = nil
     let onRowDoubleClick: (FolderHierarchyTableRow) -> Void
     let onKeyPressA: () -> Void
     let onKeyPressSpace: () -> Void
@@ -368,6 +403,7 @@ private struct FolderHierarchyTableSelectionHandler: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView {
         let view = FolderHierarchySelectionView(selectedRowIds: $selectedRowIds)
+        locator?.anchor = view
         view.rows = rows
         view.onRowDoubleClick = onRowDoubleClick
         view.onKeyPressA = onKeyPressA

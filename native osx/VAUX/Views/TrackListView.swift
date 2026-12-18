@@ -3,12 +3,7 @@ import UniformTypeIdentifiers
 import AppKit
 import Combine
 
-/// Posted when the track table handles a row double-click (before SwiftUI cells see the event). Cells use this to cancel pending single-click-to-edit.
-private extension Notification.Name {
-    static let trackListRowDoubleClicked = Notification.Name("trackListRowDoubleClicked")
-}
-
-/// Finds the SwiftUI `Table`'s underlying `NSTableView`, skipping SwiftUI `List` outline table views.
+/// Finds the track list's `NSTableView`, skipping SwiftUI `List` outline table views.
 fileprivate func findTrackListNSTableView(in view: NSView?) -> NSTableView? {
     guard let view = view else { return nil }
     if let tableView = view as? NSTableView {
@@ -74,474 +69,10 @@ enum TrackColumn: String, CaseIterable, Hashable {
         }
     }
 
-    /// Columns implemented in `TrackTable` (gear menu only lists these so toggles match real columns).
-    /// Columns in the main track table (SwiftUI `TableColumnBuilder` supports at most 10 columns here).
+    /// Columns of the main track table (`TrackNSTable`), in their default order.
     static let trackListTableColumns: [TrackColumn] = [
         .waveformData, .title, .artist, .album, .duration, .rating, .dateAdded, .generalTags, .type,
     ]
-}
-
-struct TrackTable: View {
-    let displayItems: [TrackDisplayItem]
-    @Binding var selectedTracks: Set<TrackDisplayItem.ID>
-    @Binding var sortOrder: [KeyPathComparator<TrackDisplayItem>]
-    @Binding var visibleColumns: Set<TrackColumn>
-    @Binding var columnCustomization: TableColumnCustomization<TrackDisplayItem>
-    @Binding var columnWidths: [TrackColumn: CGFloat]
-    @Binding var isTextFieldFocused: Bool
-    @FocusState var isTableFocused: Bool
-    /// Not observed: playback state reaches the waveform cells through their own
-    /// `TrackPlaybackState`, so a playback tick or play/pause does not re-run this body.
-    let audioService: AudioService
-    @ObservedObject var metadataManager: TrackMetadataManager
-    let waveformServiceHolder: WaveformServiceHolder
-    let collectionService: CollectionService
-    @ObservedObject var trackGroupService: TrackGroupService
-    let onKeyPressBackspace: () -> Void
-    let onKeyPressSpace: () -> Void
-    let onColumnWidthChange: () -> Void
-    let onGroupToggle: (String) -> Void
-    /// Stable reference the row drag providers read the selection through (see `TrackTableRows`).
-    @State private var dragSelection = TrackTableDragSelection()
-    
-    var body: some View {
-        // Live binding for the drag providers; a reference, so the rows below stay equal.
-        let _ = { dragSelection.binding = $selectedTracks }()
-        // Whole rows are draggable (like Finder or Music): the table drags every selected row,
-        // asking each row for its own item.
-        Table(of: TrackDisplayItem.self, selection: $selectedTracks, sortOrder: $sortOrder, columnCustomization: $columnCustomization) {
-            TableColumn("Waveform", value: \.track.waveformPointCount) { displayItem in
-                waveformTableCell(for: displayItem)
-            }
-            .width(min: 120, ideal: columnWidths[.waveformData] ?? 160, max:200)
-            .customizationID(TrackColumn.waveformData.rawValue)
-            
-            TableColumn("Title", value: \.track.title) { displayItem in
-                titleCell(for: displayItem)
-            }
-            .width(min: 150, ideal: columnWidths[.title] ?? 250)
-            .customizationID(TrackColumn.title.rawValue)
-            
-            TableColumn("Artist", value: \.track.artist) { displayItem in
-                artistTableCell(for: displayItem)
-            }
-            .width(min: 100, ideal: columnWidths[.artist] ?? 150)
-            .customizationID(TrackColumn.artist.rawValue)
-            
-            TableColumn("Album", value: \.track.album) { displayItem in
-                albumTableCell(for: displayItem)
-            }
-            .width(min: 100, ideal: columnWidths[.album] ?? 120)
-            .customizationID(TrackColumn.album.rawValue)
-            
-            TableColumn("Duration", value: \.track.formattedDuration) { displayItem in
-                durationTableCell(for: displayItem)
-            }
-            .width(min: 5, ideal: 10, max:80)
-            .customizationID(TrackColumn.duration.rawValue)
-            
-            TableColumn("Rating", value: \.track.rating) { displayItem in
-                ratingTableCell(for: displayItem)
-            }
-            .width(min: 60, ideal: columnWidths[.rating] ?? 70, max: 100)
-            .customizationID(TrackColumn.rating.rawValue)
-            
-            TableColumn("Date Added", value: \.track.dateAddedSortValue) { displayItem in
-                dateAddedTableCell(for: displayItem)
-            }
-            .width(min: 120, ideal: columnWidths[.dateAdded] ?? 140)
-            .customizationID(TrackColumn.dateAdded.rawValue)
-            
-            TableColumn("Tags", value: \.track.generalTags.count) { displayItem in
-                tagsTableCell(for: displayItem)
-            }
-            .width(min: 120, ideal: columnWidths[.generalTags] ?? 200, max:600)
-            .customizationID(TrackColumn.generalTags.rawValue)
-            
-            TableColumn("Type", value: \.track.sourceType.rawValue) { displayItem in
-                typeTableCell(for: displayItem)
-            }
-            .width(min: 72, ideal: columnWidths[.type] ?? 100, max: 160)
-            .customizationID(TrackColumn.type.rawValue)
-        } rows: {
-            TrackTableRows(items: displayItems, selection: dragSelection)
-        }
-        .tableStyle(.bordered)
-        .focusable()
-        .focused($isTableFocused)
-        .background(TableWidthObserver(columnWidths: $columnWidths, onWidthChange: onColumnWidthChange))
-        .onDeleteCommand {
-            if !isTextFieldFocused && isTableFocused && !selectedTracks.isEmpty {
-                onKeyPressBackspace()
-            }
-        }
-        .onKeyPress(.space) {
-            // `SwiftUIOutlineTableView` applies Space after key handling; returning `.handled` here
-            // suppresses that default (which was updating `selection` even when an `NSEvent` monitor consumed the key).
-            guard !isTextFieldFocused else { return .ignored }
-            onKeyPressSpace()
-            return .handled
-        }
-        .onAppear {
-            // Set focus to the table when it appears to ensure it can receive keyboard events
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                isTableFocused = true
-            }
-        }
-    }
-    
-    @ViewBuilder
-    private func waveformTableCell(for displayItem: TrackDisplayItem) -> some View {
-        WaveformColumn.make(
-            track: displayItem.track,
-            audioService: audioService,
-            waveformServiceHolder: waveformServiceHolder,
-            collectionService: collectionService
-        )
-        .id("waveform-\(displayItem.track.id ?? -1)")
-        .help(tooltipForDisplayItem(displayItem))
-        .background(backgroundForDisplayItem(displayItem))
-    }
-    
-    private func artistTableCell(for displayItem: TrackDisplayItem) -> some View {
-        EditableTrackCell(
-            text: displayItem.track.artist,
-            trackId: displayItem.track.id,
-            property: "artist",
-            isSelected: selectedTracks.contains(displayItem.id),
-            metadataManager: metadataManager
-        )
-            .padding(.vertical, 2)
-            .background(backgroundForDisplayItem(displayItem))
-            .cornerRadius(4)
-    }
-    
-    private func albumTableCell(for displayItem: TrackDisplayItem) -> some View {
-        EditableTrackCell(
-            text: displayItem.track.album,
-            trackId: displayItem.track.id,
-            property: "album",
-            isSelected: selectedTracks.contains(displayItem.id),
-            metadataManager: metadataManager
-        )
-            .padding(.vertical, 2)
-            .background(backgroundForDisplayItem(displayItem))
-            .cornerRadius(4)
-    }
-    
-    private func durationTableCell(for displayItem: TrackDisplayItem) -> some View {
-        Text(displayItem.track.formattedDuration)
-            .padding(.vertical, 2)
-            .background(backgroundForDisplayItem(displayItem))
-            .cornerRadius(4)
-    }
-    
-    private func ratingTableCell(for displayItem: TrackDisplayItem) -> some View {
-        ratingCell(for: displayItem)
-            .padding(.vertical, 2)
-            .background(backgroundForDisplayItem(displayItem))
-            .cornerRadius(4)
-    }
-    
-    private func dateAddedTableCell(for displayItem: TrackDisplayItem) -> some View {
-        Text(displayItem.track.formattedDateAdded)
-            .padding(.vertical, 2)
-            .background(backgroundForDisplayItem(displayItem))
-            .cornerRadius(4)
-    }
-    
-    private func typeTableCell(for displayItem: TrackDisplayItem) -> some View {
-        typeCell(for: displayItem.track)
-            .padding(.vertical, 2)
-            .background(backgroundForDisplayItem(displayItem))
-            .cornerRadius(4)
-    }
-    
-    @ViewBuilder
-    private func tagsTableCell(for displayItem: TrackDisplayItem) -> some View {
-        if let trackId = displayItem.track.id {
-            // Read once per row: includes optimistic tag edits not yet saved to the collection.
-            InteractiveTagsView_New(
-                trackId: trackId,
-                tags: metadataManager.getTrack(id: trackId)?.generalTags ?? displayItem.track.generalTags,
-                metadataManager: metadataManager,
-                isTextFieldFocused: $isTextFieldFocused
-            )
-            .padding(.vertical, 2)
-            .background(backgroundForDisplayItem(displayItem))
-            .cornerRadius(4)
-        }
-    }
-    
-    @ViewBuilder
-    private func titleCell(for displayItem: TrackDisplayItem) -> some View {
-        HStack(spacing: 8) {
-            // Enhanced chevron indicator for container tracks
-            if case .container(let groupedTrack) = displayItem {
-                Button(action: {
-                    // The press also reached the row's click-to-edit monitor: this click is for the chevron.
-                    if let trackId = displayItem.track.id {
-                        InlineEditClickTracker.shared.cancel(trackId: trackId)
-                    }
-                    onGroupToggle(groupedTrack.group.id)
-                }) {
-                    ZStack {
-                        Circle()
-                            .fill(Color.accentColor.opacity(0.1))
-                            .frame(width: 18, height: 18)
-                        
-                        Image(systemName: groupedTrack.isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.accentColor)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(PlainButtonStyle())
-                .help("Click to \(groupedTrack.isExpanded ? "collapse" : "expand") group (\(groupedTrack.trackCount) tracks)")
-            } else if case .groupMember(let track, let groupId) = displayItem {
-                // Enhanced indentation for group members with visual connection line
-                HStack(spacing: 0) {
-                    // Connection line from parent group
-                    Rectangle()
-                        .fill(Color.secondary.opacity(0.4))
-                        .frame(width: 1, height: 20)
-                        .padding(.leading, 8)
-                    
-                    // Horizontal connector
-                    Rectangle()
-                        .fill(Color.secondary.opacity(0.4))
-                        .frame(width: 8, height: 1)
-                    
-                    // Main track indicator or member bullet
-                    let isMainTrack = getGroupById(groupId)?.mainTrackId == track.id
-                    Circle()
-                        .fill(isMainTrack ? Color.yellow : Color.secondary.opacity(0.6))
-                        .frame(width: 4, height: 4)
-                        .padding(.trailing, 4)
-                }
-                .frame(width: 24)
-            } else {
-                // Individual tracks get no indentation but maintain alignment
-                Spacer()
-                    .frame(width: 0)
-            }
-            
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    // Title with enhanced styling based on item type
-                    HStack(spacing: 4) {
-                        // Group icon for container tracks
-                        if displayItem.isContainer {
-                            Image(systemName: "rectangle.3.group")
-                                .font(.caption)
-                                .foregroundColor(.accentColor)
-                        }
-                        
-                        EditableTrackCell(
-                            text: displayItem.track.title,
-                            trackId: displayItem.track.id,
-                            property: "title",
-                            isSelected: selectedTracks.contains(displayItem.id),
-                            fontWeight: displayItem.isContainer ? .semibold : 
-                                       displayItem.isMember ? .regular : .medium,
-                            metadataManager: metadataManager
-                        )
-                            .foregroundColor(displayItem.isContainer ? .accentColor : .primary)
-                    }
-                    
-                    // Enhanced track count display for container tracks
-                    if case .container(let groupedTrack) = displayItem {
-                        HStack(spacing: 2) {
-                            Image(systemName: "music.note.list")
-                                .font(.system(size: 8))
-                                .foregroundColor(.accentColor)
-                            Text("\(groupedTrack.trackCount)")
-                                .font(.caption)
-                                .fontWeight(.medium)
-                                .foregroundColor(.accentColor)
-                        }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.15))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(Color.accentColor.opacity(0.3), lineWidth: 0.5)
-                        )
-                        .cornerRadius(8)
-                    }
-                    
-                    // Show main track indicator for group members
-                    if case .groupMember(let track, let groupId) = displayItem,
-                       let group = getGroupById(groupId),
-                       track.id == group.mainTrackId {
-                        HStack(spacing: 2) {
-                            Image(systemName: "star.fill")
-                                .font(.caption2)
-                                .foregroundColor(.yellow)
-                            Text("MAIN")
-                                .font(.system(size: 8, weight: .bold))
-                                .foregroundColor(.yellow)
-                                .padding(.horizontal, 3)
-                                .padding(.vertical, 1)
-                                .background(Color.yellow.opacity(0.2))
-                                .cornerRadius(3)
-                        }
-                        .help("Main track in group")
-                    }
-                    
-                    Spacer()
-                }
-                
-                // Artist info (only show if not empty and not "Unknown")
-                if !displayItem.track.artist.isEmpty && displayItem.track.artist != "Unknown" {
-                    Text(displayItem.track.artist)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-        }
-        .padding(.vertical, 2)
-        .background(backgroundForDisplayItem(displayItem))
-        .cornerRadius(4)
-    }
-    
-    @ViewBuilder
-    private func ratingCell(for displayItem: TrackDisplayItem) -> some View {
-        if let trackId = displayItem.track.id {
-            // Read once per row: includes an optimistic rating not yet saved to the collection.
-            InteractiveStarRating_New(
-                trackId: trackId,
-                rating: metadataManager.getTrack(id: trackId)?.rating ?? displayItem.track.rating,
-                metadataManager: metadataManager
-            )
-        }
-    }
-    
-    @ViewBuilder
-    private func typeCell(for track: Track) -> some View {
-        HStack {
-            Image(systemName: iconName(for: track.sourceType))
-                .foregroundColor(color(for: track.sourceType))
-            Text(track.sourceType.rawValue.capitalized)
-                .font(.caption)
-                .foregroundColor(.secondary)
-        }
-    }
-    
-    // Helper method to generate tooltip text for display items
-    private func tooltipForDisplayItem(_ displayItem: TrackDisplayItem) -> String {
-        switch displayItem {
-        case .container(let groupedTrack):
-            return "Track Group: \(groupedTrack.title) (\(groupedTrack.trackCount) tracks)"
-        case .groupMember(let track, let groupId):
-            if let group = getGroupById(groupId), track.id == group.mainTrackId {
-                return "Main track in group: \(track.title)"
-            } else {
-                return "Group member: \(track.title)"
-            }
-        case .individual(let track):
-            return "Individual track: \(track.title)"
-        }
-    }
-    
-    private func iconName(for sourceType: TrackSource) -> String {
-        switch sourceType {
-        case .local:
-            return "music.note"
-        case .youtube:
-            return "play.rectangle"
-        case .url:
-            return "link"
-        }
-    }
-    
-    private func color(for sourceType: TrackSource) -> Color {
-        switch sourceType {
-        case .local:
-            return .blue
-        case .youtube:
-            return .red
-        case .url:
-            return .green
-        }
-    }
-
-    @ViewBuilder
-    private func backgroundForDisplayItem(_ displayItem: TrackDisplayItem) -> some View {
-        switch displayItem {
-        case .container:
-            // Distinct background for container tracks with subtle accent color
-            RoundedRectangle(cornerRadius: 6)
-                .fill(Color.accentColor.opacity(0.12))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.accentColor.opacity(0.25), lineWidth: 1)
-                )
-        case .groupMember(let track, let groupId):
-            // Enhanced background for group members with indentation effect
-            let isMainTrack = getGroupById(groupId)?.mainTrackId == track.id
-            RoundedRectangle(cornerRadius: 4)
-                .fill(isMainTrack ? 
-                      Color.yellow.opacity(0.15) : 
-                      Color.secondary.opacity(0.08))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 4)
-                        .stroke(isMainTrack ? 
-                               Color.yellow.opacity(0.3) : 
-                               Color.secondary.opacity(0.2), lineWidth: 0.5)
-                )
-        case .individual:
-            Color.clear
-        }
-    }
-    
-    // Helper method to get group by ID from trackGroupService
-    private func getGroupById(_ groupId: String) -> TrackGroup? {
-        return trackGroupService.groups.first { $0.id == groupId }
-    }
-
-}
-
-/// Holds `TrackTable`'s selection binding for the row drag providers.
-final class TrackTableDragSelection {
-    var binding: Binding<Set<TrackDisplayItem.ID>>?
-}
-
-/// `TrackTable`'s rows, each draggable (file URLs for external apps + plain text for in-app).
-///
-/// Its own `Equatable` type on purpose: `.itemProvider` closures are new on every evaluation,
-/// so rows built inline in `TrackTable.body` were re-diffed for every row (10k rows: ~200 ms)
-/// on each playback tick and selection change. Equal items and the same selection reference
-/// let SwiftUI skip them.
-struct TrackTableRows: TableRowContent, Equatable {
-    let items: [TrackDisplayItem]
-    let selection: TrackTableDragSelection
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.selection === rhs.selection && lhs.items == rhs.items
-    }
-
-    var tableRowBody: some TableRowContent<TrackDisplayItem> {
-        ForEach(items) { displayItem in
-            TableRow(displayItem)
-                .itemProvider { [selection] in
-                    Self.dragItemProvider(for: displayItem, selected: selection.binding?.wrappedValue ?? [])
-                }
-        }
-    }
-
-    /// Drag item for one row. The table calls this for every selected row when a drag starts
-    /// (and on mouse-down), so it only looks at its own row.
-    /// A group container drags its main track; a member row whose container is also selected
-    /// returns nil, so the drag carries that group once.
-    private static func dragItemProvider(for displayItem: TrackDisplayItem, selected: Set<TrackDisplayItem.ID>) -> NSItemProvider? {
-        if case .groupMember(_, let groupId) = displayItem,
-           selected.contains(displayItem.id),
-           selected.contains(TrackDisplayItem.containerId(groupId: groupId)) {
-            return nil
-        }
-        return TrackDragItemProvider.make(for: [displayItem.track])
-    }
 }
 
 struct TrackListView: View {
@@ -563,17 +94,23 @@ struct TrackListView: View {
     @EnvironmentObject var waveformServiceHolder: WaveformServiceHolder
     @StateObject private var metadataManager: TrackMetadataManager
     @ObservedObject var trackGroupService: TrackGroupService
-    @StateObject private var trackDisplayService: TrackDisplayService
+    /// Rows per view, computed off the main actor and cached (owned by `MainContentArea`).
+    @ObservedObject var rowsModel: TrackListRowsModel
+    /// Identifies what is shown (library, a playlist, a playlist folder) for the row cache
+    /// and the per-view selection and scroll position.
+    let viewKey: String
     @State private var sortOrder = [KeyPathComparator(\TrackDisplayItem.track.title)]
     @State private var selectedDisplayItems = Set<TrackDisplayItem.ID>()
-    @State private var displayItems: [TrackDisplayItem] = []
-    @State private var lastFilteredTrackIds: [Int] = []
+    @State private var tableLocator = TrackTableLocator()
+    /// False until this list has shown rows of its own view. `rowsModel` outlives the list, so a
+    /// new list (e.g. back from the folder layout) would first mount the previous view's rows —
+    /// possibly the whole library — and then shrink them, which is slow in SwiftUI's `Table`.
+    @State private var showsOwnRows = false
     @State private var showingRatingError = false
     @State private var ratingErrorMessage = ""
     private static let defaultVisibleTrackColumns: Set<TrackColumn> = [.waveformData, .title, .artist, .album, .duration, .rating, .generalTags, .type, .dateAdded]
     
     @State private var visibleColumns: Set<TrackColumn> = Self.defaultVisibleTrackColumns
-    @State private var tableColumnCustomization: TableColumnCustomization<TrackDisplayItem> = Self.tableCustomization(matching: Self.defaultVisibleTrackColumns)
     @State private var showTagEditor = false
     @State private var showMetadataEditor = false
     @State private var columnWidths: [TrackColumn: CGFloat] = [:]
@@ -584,7 +121,6 @@ struct TrackListView: View {
     @State private var showDeleteConfirmation = false
     @State private var tracksToDelete: [Track] = []
     @FocusState private var isTextFieldFocused: Bool
-    @State private var preservedSelection: Set<Track.ID> = []
     private let visibleColumnsDefaultsKey = "TrackListView.visibleColumns"
     private let columnWidthsDefaultsKey = "TrackListView.columnWidths"
     
@@ -595,6 +131,8 @@ struct TrackListView: View {
         searchService: SearchService,
         playlistService: PlaylistService,
         trackGroupService: TrackGroupService,
+        rowsModel: TrackListRowsModel,
+        viewKey: String? = nil,
         loadedPlaylistId: String? = nil,
         onPlaylistTracksChanged: (() -> Void)? = nil,
         onNavigateToPlaylist: ((Playlist) -> Void)? = nil,
@@ -607,173 +145,100 @@ struct TrackListView: View {
         self.searchService = searchService
         self.playlistService = playlistService
         self._trackGroupService = ObservedObject(wrappedValue: trackGroupService)
+        self._rowsModel = ObservedObject(wrappedValue: rowsModel)
+        self.viewKey = viewKey ?? loadedPlaylistId ?? (tracksFilter == nil ? "library" : "filtered")
         self.loadedPlaylistId = loadedPlaylistId
         self.onPlaylistTracksChanged = onPlaylistTracksChanged
         self.onNavigateToPlaylist = onNavigateToPlaylist
         self._isImportingNewFolder = isImportingNewFolder
         self.initialLoadComplete = initialLoadComplete
         self._metadataManager = StateObject(wrappedValue: TrackMetadataManager(collectionService: collectionService))
-        self._trackDisplayService = StateObject(wrappedValue: TrackDisplayService(trackGroupService: trackGroupService))
     }
     
 
     
-    var filteredTracks: [Track] {
-        let baseTracks = tracksFilter ?? metadataManager.getAllTracks()
-        let filteredTracks = searchService.filterTracks(baseTracks)
-        return filteredTracks
+    /// Rows on screen (from `rowsModel`, which keeps them per view).
+    private var displayItems: [TrackDisplayItem] {
+        showsOwnRows || rowsModel.rowsViewKey == viewKey ? rowsModel.rows : []
     }
 
-    /// IDs only so waveform payload updates do not Equatable-compare thousands of `Track` values.
-    private var filteredTrackIds: [Int] {
-        let baseTracks = tracksFilter ?? metadataManager.tracks
-        if searchService.searchText.isEmpty {
-            return baseTracks.compactMap(\.id)
-        }
-        return searchService.filterTracks(baseTracks).compactMap(\.id)
-    }
-    
-    var filteredDisplayItems: [TrackDisplayItem] {
-        buildDisplayItems(from: filteredTracks)
+    /// What the rows are computed from. Building it is cheap (ids only); the work happens in
+    /// `rowsModel`, off the main actor and only when this changes.
+    private var rowsRequest: TrackListRowsModel.Request {
+        TrackListRowsModel.Request(
+            viewKey: viewKey,
+            baseIds: tracksFilter?.compactMap(\.id),
+            sortOrder: sortOrder,
+            query: searchService.query
+        )
     }
 
-    private func buildDisplayItems(from tracks: [Track]) -> [TrackDisplayItem] {
-        let converted = trackDisplayService.convertTracksToDisplayItems(tracks)
-        let searchFilteredItems = searchService.filterDisplayItems(converted)
-        let sortedItems = sortGroupAware(searchFilteredItems, using: sortOrder)
-        return trackDisplayService.filterCollapsedGroups(sortedItems)
-    }
-    
-    private func updateDisplayItems(trackIds: [Int]? = nil) {
-        let tracks: [Track]
-        let ids: [Int]
-        if let trackIds {
-            tracks = collectionService.tracks(ids: trackIds)
-            ids = trackIds
-        } else {
-            tracks = filteredTracks
-            ids = filteredTrackIds
+    /// Recomputes the current rows (after group edits; the model also follows group changes).
+    private func updateDisplayItems() {
+        if let request = rowsModel.currentRequest {
+            rowsModel.request(request, force: true)
         }
-        displayItems = buildDisplayItems(from: tracks)
-        lastFilteredTrackIds = ids
-        // Rows load their waveforms as they appear, plus a short look-ahead in this order
-        // (the store keeps a fixed budget instead of every track's samples).
-        waveformServiceHolder.waveformStore.setRowOrder(displayItems.map { $0.track.id ?? -1 })
     }
 
-    /// Prefer cached rows when the ID list is unchanged so waveform/playback
-    /// redraws do not regroup. When the filter changes, compute immediately so
-    /// the table does not paint one frame of the previous playlist.
-    private func resolvedDisplayItems(trackIds: [Int]) -> [TrackDisplayItem] {
-        if trackIds == lastFilteredTrackIds {
-            return displayItems
+    /// Leaving the view on screen: keep its selection and scroll position.
+    private func saveViewState() {
+        guard let shownKey = rowsModel.rowsViewKey else { return }
+        var state = TrackListRowsModel.ViewState(selection: selectedDisplayItems)
+        if let table = tableLocator.tableView, let clip = table.enclosingScrollView?.contentView, table.numberOfRows > 0 {
+            // Top edge below the header (which sits in the clip view's top inset).
+            let topY = clip.bounds.minY + clip.contentInsets.top
+            let top = table.row(at: NSPoint(x: 0, y: max(0, topY)))
+            if top >= 0, top < displayItems.count {
+                state.topRowId = displayItems[top].id
+                state.topRowIndex = top
+                state.topRowOffset = topY - table.rect(ofRow: top).minY
+            }
         }
-        return filteredDisplayItems
+        rowsModel.saveViewState(state, for: shownKey)
     }
 
-    /// Group-aware sorting that keeps group members together
-    private func sortGroupAware(_ items: [TrackDisplayItem], using sortOrder: [KeyPathComparator<TrackDisplayItem>]) -> [TrackDisplayItem] {
-        // Group items by their group association
-        var groupedItems: [String?: [TrackDisplayItem]] = [:]
-        
-        for item in items {
-            let groupKey = item.associatedGroupId
-            if groupedItems[groupKey] == nil {
-                groupedItems[groupKey] = []
-            }
-            groupedItems[groupKey]?.append(item)
+    /// Rows of another view arrived: bring back its selection and scroll position.
+    private func restoreViewState() {
+        guard let shownKey = rowsModel.rowsViewKey else { return }
+        let state = rowsModel.viewState(for: shownKey)
+        let rows = displayItems
+        // Only the saved rows are looked up (row ids are built strings: a 50k-row pass costs
+        // ~20 ms). A revisit usually has the same rows, so the saved index is checked first.
+        selectedDisplayItems = Self.rowsPresent(state.selection, in: rows)
+        let topRow: Int? = state.topRowId.flatMap { id in
+            if let index = state.topRowIndex, index < rows.count, rows[index].id == id { return index }
+            return rows.firstIndex { $0.id == id }
         }
-        
-        // Sort each group internally and collect results
-        var sortedItems: [TrackDisplayItem] = []
-        
-        // First, sort the group keys to maintain consistent ordering
-        let sortedGroupKeys = groupedItems.keys.sorted { key1, key2 in
-            // Individual tracks (nil key) are sorted by their track properties
-            // Groups are sorted by their container track properties
-            guard let key1 = key1, let key2 = key2 else {
-                // Handle individual tracks vs groups
-                if key1 == nil && key2 == nil {
-                    return false // Both individual, maintain original order
-                } else if key1 == nil {
-                    // Individual track vs group - compare individual track with group's main track
-                    let individualItems = groupedItems[nil] ?? []
-                    let groupItems = groupedItems[key2] ?? []
-                    if let individualItem = individualItems.first,
-                       let containerItem = groupItems.first(where: { $0.isContainer }) {
-                        return sortOrder.isEmpty ? false : individualItem.track.title < containerItem.track.title
-                    }
-                    return false
-                } else {
-                    // Group vs individual track
-                    let groupItems = groupedItems[key1] ?? []
-                    let individualItems = groupedItems[nil] ?? []
-                    if let containerItem = groupItems.first(where: { $0.isContainer }),
-                       let individualItem = individualItems.first {
-                        return sortOrder.isEmpty ? false : containerItem.track.title < individualItem.track.title
-                    }
-                    return true
-                }
+        let offset = state.topRowOffset
+        // After SwiftUI has handed the new rows to the table.
+        DispatchQueue.main.async { [tableLocator] in
+            guard let table = tableLocator.tableView, let clip = table.enclosingScrollView?.contentView else { return }
+            var topY: CGFloat = 0
+            if let topRow, topRow < table.numberOfRows {
+                topY = table.rect(ofRow: topRow).minY + offset
             }
-            
-            // Both are groups - compare their container tracks
-            let group1Items = groupedItems[key1] ?? []
-            let group2Items = groupedItems[key2] ?? []
-            
-            guard let container1 = group1Items.first(where: { $0.isContainer }),
-                  let container2 = group2Items.first(where: { $0.isContainer }) else {
-                return key1 < key2 // Fallback to string comparison
-            }
-            
-            // Use the first sort comparator to compare containers
-            if let firstComparator = sortOrder.first {
-                let result = firstComparator.compare(container1, container2)
-                return result == .orderedAscending
-            }
-            
-            return container1.track.title < container2.track.title
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: topY - clip.contentInsets.top))
+            table.enclosingScrollView?.reflectScrolledClipView(clip)
         }
-        
-        // Process each group in sorted order
-        for groupKey in sortedGroupKeys {
-            guard let groupItems = groupedItems[groupKey] else { continue }
-            
-            if groupKey == nil {
-                // Individual tracks - sort normally
-                let sorted = groupItems.sorted(using: sortOrder)
-                sortedItems.append(contentsOf: sorted)
-            } else {
-                // Group items - maintain group structure
-                // Container first, then sorted group members
-                let container = groupItems.first { $0.isContainer }
-                let members = groupItems.filter { $0.isMember }
-                
-                if let container = container {
-                    sortedItems.append(container)
-                }
-                
-                // Sort group members by their track properties, but keep main track first
-                let sortedMembers = members.sorted { member1, member2 in
-                    // Check if either is the main track
-                    if let groupId = groupKey,
-                       let group = trackGroupService.groups.first(where: { $0.id == groupId }) {
-                        if member1.track.id == group.mainTrackId { return true }
-                        if member2.track.id == group.mainTrackId { return false }
-                    }
-                    
-                    // Sort by track title for non-main tracks
-                    return member1.track.title < member2.track.title
-                }
-                
-                sortedItems.append(contentsOf: sortedMembers)
-            }
-        }
-        
-        return sortedItems
     }
-    
+
+    /// The ids of `ids` that are rows of `rows` (stops once all are found).
+    private static func rowsPresent(_ ids: Set<TrackDisplayItem.ID>, in rows: [TrackDisplayItem]) -> Set<TrackDisplayItem.ID> {
+        guard !ids.isEmpty else { return [] }
+        var found = Set<TrackDisplayItem.ID>()
+        for row in rows {
+            let id = row.id
+            if ids.contains(id) {
+                found.insert(id)
+                if found.count == ids.count { break }
+            }
+        }
+        return found
+    }
+
     private func handleGroupToggle(_ groupId: String) {
-        displayItems = trackDisplayService.toggleGroupExpansion(groupId: groupId, currentDisplayItems: displayItems)
+        // Groups are observed by `rowsModel`, which recomputes the rows off the main actor.
+        trackGroupService.toggleGroupExpansion(groupId: groupId)
     }
     
     private func scrollToCurrentTrack() {
@@ -794,52 +259,56 @@ struct TrackListView: View {
     }
     
     var body: some View {
-        // Compute once per body evaluation; `resolvedDisplayItems` and the
-        // `onChange` below would otherwise each run the (potentially full)
-        // search filter over the library.
-        let trackIds = filteredTrackIds
-        let items = resolvedDisplayItems(trackIds: trackIds)
-        VStack {
-            TrackTable(
-                displayItems: items,
-                selectedTracks: $selectedDisplayItems,
-                sortOrder: $sortOrder,
-                visibleColumns: $visibleColumns,
-                columnCustomization: $tableColumnCustomization,
-                columnWidths: $columnWidths,
-                isTextFieldFocused: Binding(
-                    get: { isTextFieldFocused },
-                    set: { isTextFieldFocused = $0 }
-                ),
-                audioService: audioService,
-                metadataManager: metadataManager,
-                waveformServiceHolder: waveformServiceHolder,
-                collectionService: collectionService,
-                trackGroupService: trackGroupService,
-                onKeyPressBackspace: {
-                    initiateDeleteSelectedTracks()
-                },
-                onKeyPressSpace: {
-                    audioService.togglePlayPause()
-                },
-                onColumnWidthChange: saveColumnWidths,
-                onGroupToggle: handleGroupToggle
-            )
+        // No list work here: rows come from `rowsModel` (cached per view, computed off the
+        // main actor when they change).
+        let items = displayItems
+        let request = rowsRequest
+        TrackNSTable(
+            displayItems: items,
+            selectedTracks: $selectedDisplayItems,
+            sortOrder: $sortOrder,
+            visibleColumns: $visibleColumns,
+            columnWidths: $columnWidths,
+            isTextFieldFocused: Binding(
+                get: { isTextFieldFocused },
+                set: { isTextFieldFocused = $0 }
+            ),
+            groups: trackGroupService.groups,
+            audioService: audioService,
+            metadataManager: metadataManager,
+            waveformServiceHolder: waveformServiceHolder,
+            collectionService: collectionService,
+            locator: tableLocator,
+            onKeyPressBackspace: {
+                initiateDeleteSelectedTracks()
+            },
+            onKeyPressSpace: {
+                audioService.togglePlayPause()
+            },
+            onColumnWidthChange: saveColumnWidths,
+            onGroupToggle: handleGroupToggle,
+            onRowDoubleClick: { track in
+                Task {
+                    _ = await audioService.loadTrack(track)
+                    audioService.play()
+                }
+            },
+            rowMenu: makeTrackContextMenu(selection:),
+            columnMenu: makeColumnMenu
+        )
+        .overlay(alignment: .topTrailing) {
+            if rowsModel.showsProgress {
+                ProgressView()
+                    .controlSize(.small)
+                    .padding(8)
+                    .allowsHitTesting(false)
+            }
         }
         .background(
             TableSelectionHandler(
                 selectedDisplayItems: $selectedDisplayItems,
                 displayItems: items,
-                onRowDoubleClick: { track in
-                    print("Double-clicked track: \(track.title)")
-                    print("Track path: \(track.path)")
-                    print("Is URL: \(track.isUrl)")
-                    print("Duration: \(track.duration) ms")
-                    Task {
-                        _ = await audioService.loadTrack(track)
-                        audioService.play()
-                    }
-                },
+                locator: tableLocator,
                 onKeyPressA: {
                     selectedDisplayItems = Set(displayItems.map { $0.id })
                 },
@@ -851,13 +320,6 @@ struct TrackListView: View {
                 }
             )
         )
-        .contextMenu {
-            if !selectedDisplayItems.isEmpty {
-                trackContextMenu()
-            } else {
-                columnContextMenu()
-            }
-        }
         .alert("Error", isPresented: $showingRatingError) {
             Button("OK") { }
         } message: {
@@ -906,47 +368,44 @@ struct TrackListView: View {
             }
         }
         .onAppear(perform: loadPreferences)
-        .onChange(of: visibleColumns) { _ in
+        .onChange(of: visibleColumns) { _, _ in
             saveVisibleColumns()
-            tableColumnCustomization = Self.tableCustomization(matching: visibleColumns)
         }
-        .onChange(of: tableColumnCustomization) { _, newValue in
-            let derived = Self.visibleColumns(from: newValue)
-            if derived != visibleColumns {
-                visibleColumns = derived
-                saveVisibleColumns()
+        .onChange(of: request) { oldRequest, newRequest in
+            if oldRequest.viewKey != newRequest.viewKey {
+                // The rows on screen belong to the view being left until the new ones arrive.
+                saveViewState()
+                selectedDisplayItems.removeAll()
+            } else if oldRequest.query != newRequest.query {
+                // Clear selection when search changes to avoid confusion
+                selectedDisplayItems.removeAll()
             }
+            rowsModel.request(newRequest)
         }
-        .onChange(of: trackIds) { newIds in
-            if newIds == lastFilteredTrackIds {
-                return
+        .onChange(of: rowsModel.viewChangeCount) { _, _ in
+            showsOwnRows = true
+            restoreViewState()
+        }
+        .onReceive(rowsModel.$rows) { rows in
+            // Rows load their waveforms as they appear, plus a short look-ahead in this order
+            // (the store keeps a fixed budget instead of every track's samples).
+            waveformServiceHolder.waveformStore.setRowOrder(rows.map { $0.track.id ?? -1 })
+            // Keep only selected rows that still exist.
+            if !selectedDisplayItems.isEmpty {
+                let valid = Self.rowsPresent(selectedDisplayItems, in: rows)
+                if valid.count != selectedDisplayItems.count { selectedDisplayItems = valid }
             }
-            // Use the published IDs, not `tracksFilter` on this view value.
-            // SwiftUI can fire this closure from a stale struct that still
-            // has the previous filter (the full library), which rebuilt 7k rows.
-            updateDisplayItems(trackIds: newIds)
-            
-            // Preserve selection for display items that still exist
-            let newDisplayItemIds: Set<String> = Set(displayItems.map { $0.id })
-            let validSelections = selectedDisplayItems.filter { displayItemId in
-                return newDisplayItemIds.contains(displayItemId)
-            }
-            selectedDisplayItems = validSelections
-        }
-        .onChange(of: searchService.searchText) { _ in
-            // Update display items when search changes
-            updateDisplayItems()
-            
-            // Clear selection when search changes to avoid confusion
-            selectedDisplayItems.removeAll()
-        }
-        .onChange(of: sortOrder) { _ in
-            // Update display items when sort order changes
-            updateDisplayItems()
         }
         .onAppear {
-            // Initialize display items on first load
-            updateDisplayItems()
+            rowsModel.attach(collectionService: collectionService, trackGroupService: trackGroupService)
+            rowsModel.request(request)
+            if rowsModel.rowsViewKey == request.viewKey {
+                showsOwnRows = true
+                restoreViewState()
+            }
+        }
+        .onDisappear {
+            saveViewState()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("GoToCurrentTrack"))) { _ in
             scrollToCurrentTrack()
@@ -1359,168 +818,122 @@ struct TrackListView: View {
     }
     
     // MARK: - Context Menus
-    
-    @ViewBuilder
-    private func trackContextMenu() -> some View {
-        // Track actions only
-        if !selectedDisplayItems.isEmpty {
-            Button("Play") {
-                if let selectedTrack = selectedDisplayItems.first,
-                   let displayItem = displayItems.first(where: { $0.id == selectedTrack }) {
-                    let track = displayItem.track
-                    print("Context menu play track: \(track.title)")
-                    print("Track path: \(track.path)")
-                    print("Is URL: \(track.isUrl)")
-                    print("Duration: \(track.duration) ms")
-                    Task {
-                        _ = await audioService.loadTrack(track)
-                        audioService.play()
-                    }
+
+    /// Menu for the selected rows (the table selects a right-clicked row first).
+    private func makeTrackContextMenu(selection: Set<TrackDisplayItem.ID>) -> NSMenu? {
+        guard !selection.isEmpty else { return makeColumnMenu() }
+        let selectedItems = displayItems.filter { selection.contains($0.id) }
+        guard let first = selectedItems.first else { return nil }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        menu.addItem(ClosureMenuItem("Play") {
+            Task {
+                _ = await audioService.loadTrack(first.track)
+                audioService.play()
+            }
+        })
+        menu.addItem(ClosureMenuItem("Edit Tags…") { showTagEditor = true })
+        menu.addItem(ClosureMenuItem("Edit Metadata…") { showMetadataEditor = true })
+        if let onNavigateToPlaylist {
+            let ids = selectedItems.compactMap(\.track.id)
+            let playlists = playlistService.playlistsContainingAllTracks(trackIds: ids)
+            let submenu = NSMenu()
+            submenu.autoenablesItems = false
+            if playlists.isEmpty {
+                submenu.addItem(ClosureMenuItem("No playlists", enabled: false) {})
+            } else {
+                for playlist in playlists {
+                    submenu.addItem(ClosureMenuItem(playlist.name) { onNavigateToPlaylist(playlist) })
                 }
             }
-            Button("Edit Tags…") {
-                showTagEditor = true
-            }
-            Button("Edit Metadata…") {
-                showMetadataEditor = true
-            }
-            if let onNavigateToPlaylist {
-                let selectedItems = displayItems.filter { selectedDisplayItems.contains($0.id) }
-                let ids = selectedItems.compactMap(\.track.id)
-                let playlistsWithSelection = playlistService.playlistsContainingAllTracks(trackIds: ids)
-                Menu("Open in Playlist") {
-                    if playlistsWithSelection.isEmpty {
-                        Button("No playlists") {}
-                            .disabled(true)
-                    } else {
-                        ForEach(playlistsWithSelection, id: \.id) { playlist in
-                            Button(playlist.name) {
-                                onNavigateToPlaylist(playlist)
-                            }
-                        }
-                    }
-                }
-            }
-            
-            Divider()
-            
-            // Track grouping options
-            trackGroupingContextMenu()
-            
-            Divider()
-            
-            Button(loadedPlaylistId != nil ? "Remove from Playlist" : "Move to Trash", role: .destructive) {
-                initiateDeleteSelectedTracks()
-            }
-            
-            // Only show "Refresh Data" for local files
-            if let selectedTrack = selectedDisplayItems.first,
-               let displayItem = displayItems.first(where: { $0.id == selectedTrack }),
-               !displayItem.track.isUrl {
-                let track = displayItem.track
-                Button("Refresh Data…") {
-                    refreshTrackData(track: track)
-                }
-            }
-            
-            // Only show "Reveal in Finder" for local files
-            if let selectedTrack = selectedDisplayItems.first,
-               let displayItem = displayItems.first(where: { $0.id == selectedTrack }),
-               !displayItem.track.isUrl {
-                let track = displayItem.track
-                Button("Reveal in Finder") {
-                    revealInFinder(track: track)
-                }
-            }
+            let item = NSMenuItem(title: "Open in Playlist", action: nil, keyEquivalent: "")
+            item.submenu = submenu
+            menu.addItem(item)
         }
+
+        let groupItems = trackGroupingMenuItems(selectedItems)
+        if !groupItems.isEmpty {
+            menu.addItem(.separator())
+            groupItems.forEach(menu.addItem)
+        }
+
+        menu.addItem(.separator())
+        menu.addItem(ClosureMenuItem(loadedPlaylistId != nil ? "Remove from Playlist" : "Move to Trash") {
+            initiateDeleteSelectedTracks()
+        })
+        if !first.track.isUrl {
+            let track = first.track
+            menu.addItem(ClosureMenuItem("Refresh Data…") { refreshTrackData(track: track) })
+            menu.addItem(ClosureMenuItem("Reveal in Finder") { revealInFinder(track: track) })
+        }
+        return menu
     }
-    
-    @ViewBuilder
-    private func trackGroupingContextMenu() -> some View {
-        let selectedItems = displayItems.filter { selectedDisplayItems.contains($0.id) }
-        
-        // Analyze selection to determine available options
+
+    /// Grouping actions that apply to the selected rows.
+    private func trackGroupingMenuItems(_ selectedItems: [TrackDisplayItem]) -> [NSMenuItem] {
         let individualTracks = selectedItems.filter { $0.isIndividual }
         let containerTracks = selectedItems.filter { $0.isContainer }
         let groupMembers = selectedItems.filter { $0.isMember }
-        
-        // "Group Tracks" - show when multiple individual tracks are selected
+        var items: [NSMenuItem] = []
+
+        // Several individual tracks: make a group of them.
         if individualTracks.count >= 2 && containerTracks.isEmpty && groupMembers.isEmpty {
-            Button("Group Tracks") {
-                Task {
-                    await createGroupFromSelection(selectedItems)
-                }
-            }
+            items.append(ClosureMenuItem("Group Tracks") {
+                Task { await createGroupFromSelection(selectedItems) }
+            })
         }
-        
-        // "Ungroup Tracks" - show when a single container track is selected
+        // One group.
         if selectedItems.count == 1, let containerItem = selectedItems.first, containerItem.isContainer {
-            Button("Ungroup Tracks") {
-                ungroupTracks(containerItem)
-            }
+            items.append(ClosureMenuItem("Ungroup Tracks") { ungroupTracks(containerItem) })
         }
-        
-        // "Set as Main Track" - show when a single group member is selected
+        // One group member.
         if selectedItems.count == 1, let memberItem = selectedItems.first, memberItem.isMember {
-            Button("Set as Main Track") {
-                setAsMainTrack(memberItem)
-            }
+            items.append(ClosureMenuItem("Set as Main Track") { setAsMainTrack(memberItem) })
         }
-        
-        // "Add to Group" - show when selection includes individual tracks and one container
-        if individualTracks.count >= 1 && containerTracks.count == 1 && groupMembers.isEmpty {
-            Button("Add to Group") {
-                addTracksToExistingGroup(individualTracks: individualTracks, containerTrack: containerTracks.first!)
-            }
+        // Individual tracks and one group: add them to it.
+        if individualTracks.count >= 1 && containerTracks.count == 1 && groupMembers.isEmpty, let container = containerTracks.first {
+            items.append(ClosureMenuItem("Add to Group") {
+                addTracksToExistingGroup(individualTracks: individualTracks, containerTrack: container)
+            })
         }
-        
-        // "Remove from Group" - show when a single group member is selected (but not main track)
-        if selectedItems.count == 1, let memberItem = selectedItems.first, memberItem.isMember {
-            if let groupId = memberItem.groupId,
-               let group = trackGroupService.groups.first(where: { $0.id == groupId }),
-               memberItem.track.id != group.mainTrackId {
-                Button("Remove from Group") {
-                    removeTrackFromGroup(memberItem)
-                }
-            }
+        // One group member that is not the main track.
+        if selectedItems.count == 1, let memberItem = selectedItems.first, memberItem.isMember,
+           let groupId = memberItem.groupId,
+           let group = trackGroupService.groups.first(where: { $0.id == groupId }),
+           memberItem.track.id != group.mainTrackId {
+            items.append(ClosureMenuItem("Remove from Group") { removeTrackFromGroup(memberItem) })
         }
+        return items
     }
-    
-    @ViewBuilder
-    private func columnContextMenu() -> some View {
-        // Column visibility only
-        ForEach(TrackColumn.trackListTableColumns, id: \.self) { column in
-            Button {
+
+    /// Column visibility (header, or a right click below the rows).
+    private func makeColumnMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for column in TrackColumn.trackListTableColumns {
+            // Title and waveform are always shown.
+            let fixed = column == .title || column == .waveformData
+            let item = ClosureMenuItem(column.displayName, enabled: !fixed) {
                 if visibleColumns.contains(column) {
-                    // Always keep title and waveform columns visible
-                    if column != .title && column != .waveformData && visibleColumns.count > 2 {
-                        visibleColumns.remove(column)
-                    }
+                    if !fixed && visibleColumns.count > 2 { visibleColumns.remove(column) }
                 } else {
                     visibleColumns.insert(column)
                 }
-            } label: {
-                HStack {
-                    Text(column.displayName)
-                    Spacer()
-                    if visibleColumns.contains(column) {
-                        Image(systemName: "checkmark")
-                    }
-                }
             }
-            .disabled(column == .title || column == .waveformData) // Title and waveform columns are always visible
+            item.state = visibleColumns.contains(column) || fixed ? .on : .off
+            menu.addItem(item)
         }
-        Divider()
-        Button("Show All Columns") {
+        menu.addItem(.separator())
+        menu.addItem(ClosureMenuItem("Show All Columns") {
             visibleColumns = Set(TrackColumn.trackListTableColumns)
-        }
-        Button("Show Default Columns") {
-            visibleColumns = [.waveformData, .title, .artist, .album, .duration, .rating, .generalTags, .type, .dateAdded]
-        }
+        })
+        menu.addItem(ClosureMenuItem("Show Default Columns") {
+            visibleColumns = Self.defaultVisibleTrackColumns
+        })
+        return menu
     }
-    
 
-    
     // MARK: - Cell Views
     
     @ViewBuilder
@@ -1584,29 +997,6 @@ struct TrackListView: View {
     
     // MARK: - Column Width Persistence
     
-    private static func tableCustomization(matching visible: Set<TrackColumn>) -> TableColumnCustomization<TrackDisplayItem> {
-        var c = TableColumnCustomization<TrackDisplayItem>()
-        for col in TrackColumn.trackListTableColumns {
-            switch col {
-            case .waveformData, .title:
-                c[visibility: col.rawValue] = .visible
-            default:
-                c[visibility: col.rawValue] = visible.contains(col) ? .visible : .hidden
-            }
-        }
-        return c
-    }
-    
-    private static func visibleColumns(from customization: TableColumnCustomization<TrackDisplayItem>) -> Set<TrackColumn> {
-        var result: Set<TrackColumn> = [.waveformData, .title]
-        for col in TrackColumn.trackListTableColumns where col != .waveformData && col != .title {
-            if customization[visibility: col.rawValue] != .hidden {
-                result.insert(col)
-            }
-        }
-        return result
-    }
-    
     private func loadPreferences() {
         print("🔧 [TrackListView] Loading preferences...")
         guard !hasLoadedPreferences else { 
@@ -1621,7 +1011,6 @@ struct TrackListView: View {
             if !parsed.isEmpty {
                 let allowed = Set(TrackColumn.trackListTableColumns)
                 visibleColumns = parsed.intersection(allowed).union([.waveformData, .title])
-                tableColumnCustomization = Self.tableCustomization(matching: visibleColumns)
                 print("🔧 [TrackListView] Loaded visible columns: \(visibleColumns.map { $0.displayName })")
             } else {
                 print("🔧 [TrackListView] No valid visible columns found in stored data: \(stored)")
@@ -1846,25 +1235,50 @@ struct TableWidthObserver: NSViewRepresentable {
         audioService: AudioService(),
         searchService: SearchService(),
         playlistService: PlaylistService(),
-        trackGroupService: trackGroupService
+        trackGroupService: trackGroupService,
+        rowsModel: TrackListRowsModel()
     )
     .environmentObject(WaveformServiceHolder())
 }
 
 
+/// Finds the track list's `NSTableView` (for saving and restoring the scroll position per view):
+/// the table registers itself; otherwise it is looked up from the selection handler's window.
+final class TrackTableLocator {
+    weak var anchor: NSView?
+    weak var explicitTable: NSTableView?
+    var tableView: NSTableView? { explicitTable ?? findTrackListNSTableView(in: anchor?.window?.contentView) }
+}
+
+/// Menu item that runs a closure.
+final class ClosureMenuItem: NSMenuItem {
+    private let handler: () -> Void
+
+    init(_ title: String, enabled: Bool = true, handler: @escaping () -> Void) {
+        self.handler = handler
+        super.init(title: title, action: #selector(run), keyEquivalent: "")
+        target = self
+        isEnabled = enabled
+    }
+
+    required init(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func run() { handler() }
+}
+
 // MARK: - Table Selection Handler
 struct TableSelectionHandler: NSViewRepresentable {
     @Binding var selectedDisplayItems: Set<TrackDisplayItem.ID>
     let displayItems: [TrackDisplayItem]
-    let onRowDoubleClick: (Track) -> Void
+    var locator: TrackTableLocator? = nil
     let onKeyPressA: () -> Void
     let onKeyPressBackspace: () -> Void
     let onGoToCurrentTrack: () -> Void
     
     func makeNSView(context: Context) -> NSView {
         let view = TableSelectionView(selectedDisplayItems: _selectedDisplayItems)
+        locator?.anchor = view
         view.displayItems = displayItems
-        view.onRowDoubleClick = onRowDoubleClick
         view.onKeyPressA = onKeyPressA
         view.onKeyPressBackspace = onKeyPressBackspace
         view.onGoToCurrentTrack = onGoToCurrentTrack
@@ -1874,7 +1288,6 @@ struct TableSelectionHandler: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         if let view = nsView as? TableSelectionView {
             view.displayItems = displayItems
-            view.onRowDoubleClick = onRowDoubleClick
             view.onKeyPressA = onKeyPressA
             view.onKeyPressBackspace = onKeyPressBackspace
             view.onGoToCurrentTrack = onGoToCurrentTrack
@@ -1889,7 +1302,6 @@ struct TableSelectionHandler: NSViewRepresentable {
 class TableSelectionView: NSView {
     var selectedDisplayItems: Binding<Set<TrackDisplayItem.ID>>
     var displayItems: [TrackDisplayItem] = []
-    var onRowDoubleClick: ((Track) -> Void)?
     var onKeyPressA: (() -> Void)?
     var onKeyPressBackspace: (() -> Void)?
     var onGoToCurrentTrack: (() -> Void)?
@@ -1989,30 +1401,7 @@ class TableSelectionView: NSView {
     private func handleMouseDown(_ event: NSEvent) -> NSEvent? {
         guard let window = self.window, window == event.window else { return event }
         
-        // Row double-click: handled here so it works when the row wasn't selected yet
-        // (editable cells use allowsHitTesting(isSelected), so SwiftUI never sees the first click).
-        if event.clickCount == 2, let play = onRowDoubleClick,
-           let tableView = findTableView(in: window.contentView) {
-            let locationInTable = tableView.convert(event.locationInWindow, from: nil)
-            if tableView.bounds.contains(locationInTable) {
-                let row = tableView.row(at: locationInTable)
-                if row >= 0 && row < displayItems.count {
-                    let track = displayItems[row].track
-                    if let tid = track.id {
-                        NotificationCenter.default.post(
-                            name: .trackListRowDoubleClicked,
-                            object: nil,
-                            userInfo: ["trackId": tid]
-                        )
-                    }
-                    DispatchQueue.main.async {
-                        play(track)
-                    }
-                    return nil
-                }
-            }
-        }
-        
+        // Double-click (play) and click-to-edit are the table's own (`TrackNSTable`).
         // Check if we are in an editing state (text field/view is first responder)
         // This handles the case where user is editing a tag and clicks another row
         let firstResponder = window.firstResponder
@@ -2058,20 +1447,7 @@ class TableSelectionView: NSView {
             }
         }
         
-        notePressForInlineEdit(event, in: window)
         return event
-    }
-    
-    /// A plain press on an editable cell of an already selected row may start inline editing.
-    /// The table still handles the press (selection, row drag); `InlineEditClickTracker` decides
-    /// once the button is released whether it was a click.
-    private func notePressForInlineEdit(_ event: NSEvent, in window: NSWindow) {
-        guard let tableView = findTableView(in: window.contentView),
-              let (row, property) = InlineEditClickTracker.editableCellPress(event, in: tableView, window: window),
-              row < displayItems.count else { return }
-        let item = displayItems[row]
-        guard selectedDisplayItems.wrappedValue.contains(item.id), let trackId = item.track.id else { return }
-        InlineEditClickTracker.shared.pressOnSelectedCell(.init(trackId: trackId, property: property))
     }
     
     required init?(coder: NSCoder) {
@@ -2082,44 +1458,8 @@ class TableSelectionView: NSView {
         return super.hitTest(point)
     }
     
-    override func rightMouseDown(with event: NSEvent) {
-        // Find the NSTableView in the view hierarchy
-        if let tableView = findTableView(in: self.window?.contentView) {
-            // Convert the event location to the table view's coordinate space
-            let locationInTableView = tableView.convert(event.locationInWindow, from: nil)
-            let row = tableView.row(at: locationInTableView)
-            
-            if row >= 0 && row < displayItems.count {
-                let displayItem = displayItems[row]
-                let displayItemId = displayItem.id
-                
-                // If the clicked row is already part of the selection, preserve the selection
-                // and just show the context menu for the current selection
-                if selectedDisplayItems.wrappedValue.contains(displayItemId) {
-                    self.nextResponder?.rightMouseDown(with: event)
-                    return
-                }
-                
-                // Select the clicked row immediately and synchronously
-                selectedDisplayItems.wrappedValue = [displayItemId]
-                
-                // Update the table view selection
-                let indexSet = IndexSet(integer: row)
-                tableView.selectRowIndexes(indexSet, byExtendingSelection: false)
-                
-                // Use a small delay to ensure the selection is processed before showing context menu
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
-                    // Forward the event to the next responder to show context menu
-                    self.nextResponder?.rightMouseDown(with: event)
-                }
-                return
-            }
-        }
-        
-        // If no valid row was found, forward immediately
-        self.nextResponder?.rightMouseDown(with: event)
-    }
-    
+    // Right clicks: the table shows the menu and selects the clicked row (`TrackListTableView`).
+
     private func findTableView(in view: NSView?) -> NSTableView? {
         findTrackListNSTableView(in: view)
     }
@@ -2127,10 +1467,11 @@ class TableSelectionView: NSView {
 
 // MARK: - Editable Track Cell
 
-/// Shared single-click-to-edit timer for `EditableTrackCell`.
+/// Shared single-click-to-edit timer for `EditableTrackCell` (folder table; the main track
+/// list edits with its own AppKit text fields).
 ///
 /// Cells never take clicks themselves (so a press on any text cell can start a native row drag);
-/// the tables' AppKit mouse monitors report presses on already selected editable cells here.
+/// the folder table's AppKit mouse monitor reports presses on already selected editable cells here.
 /// One instance serves every cell, so rows carry no per-cell click counters or work items.
 /// Only one cell can have a pending click at a time.
 @MainActor
@@ -2154,21 +1495,8 @@ final class InlineEditClickTracker {
     private var pendingWork: DispatchWorkItem?
     /// Bumped by every new press, so an older press still waiting for its mouse-up gives up.
     private var pressGeneration = 0
-    private var doubleClickObserver: NSObjectProtocol?
 
-    private init() {
-        // AppKit-level row double-click (TableSelectionView) cancels a pending single-click edit.
-        doubleClickObserver = NotificationCenter.default.addObserver(
-            forName: .trackListRowDoubleClicked,
-            object: nil,
-            queue: nil
-        ) { [weak self] note in
-            guard let trackId = note.userInfo?["trackId"] as? Int else { return }
-            MainActor.assumeIsolated {
-                self?.cancel(trackId: trackId)
-            }
-        }
-    }
+    private init() {}
 
     /// Editable column (by `NSTableColumn.title`) to the metadata property it edits.
     static func property(forColumnTitle title: String) -> String? {
@@ -2279,6 +1607,7 @@ struct EditableTrackCell: View {
     @State private var committed: CommittedEdit?
 
     private struct CommittedEdit: Equatable {
+        let trackId: Int?
         let value: String
         let replacedText: String
     }
@@ -2300,7 +1629,7 @@ struct EditableTrackCell: View {
     }
 
     private var displayedText: String {
-        if let committed, committed.replacedText == text { return committed.value }
+        if let committed, committed.trackId == trackId, committed.replacedText == text { return committed.value }
         return text
     }
 
@@ -2329,6 +1658,11 @@ struct EditableTrackCell: View {
                 InlineEditClickTracker.shared.cancel(clickKey)
             }
         }
+        .onChange(of: trackId) { _, _ in
+            // Rows are positional: this cell now shows another track.
+            isEditing = false
+            committed = nil
+        }
     }
 
     private var label: some View {
@@ -2343,7 +1677,7 @@ struct EditableTrackCell: View {
         guard isEditing else { return }
         isEditing = false
         guard value != text, let trackId else { return }
-        committed = CommittedEdit(value: value, replacedText: text)
+        committed = CommittedEdit(trackId: trackId, value: value, replacedText: text)
         Task { @MainActor in
             try? await metadataManager.updateTrackMetadata(trackId: trackId, updates: [property: value])
         }

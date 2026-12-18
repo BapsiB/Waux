@@ -18,6 +18,9 @@ struct MainContentArea: View {
     @StateObject private var searchService = SearchService()
     @State private var showFolderView = false
     @StateObject private var folderManager = FolderHierarchyManager()
+    /// Track list rows per view; lives here so caches, selection and scroll positions survive
+    /// switching playlists and the folder layout.
+    @StateObject private var trackListRows = TrackListRowsModel()
     @State private var hasAutoLoadedFirstTrack = false
     @State private var currentCollectionId: String? = nil
     
@@ -64,6 +67,8 @@ struct MainContentArea: View {
                                 searchService: searchService,
                                 playlistService: playlistService,
                                 trackGroupService: trackGroupService,
+                                rowsModel: trackListRows,
+                                viewKey: selectedItem?.id ?? "library",
                                 loadedPlaylistId: {
                                     if case .playlist(let p) = selectedItem { return p.id }
                                     return nil

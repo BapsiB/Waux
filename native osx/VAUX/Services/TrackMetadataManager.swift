@@ -34,6 +34,10 @@ class TrackMetadataManager: ObservableObject {
     
     // Debounced batch updates to prevent excessive database writes
     private var pendingUpdates: [Int: TrackChanges] = [:]
+    /// Tracks whose tag or rating write has started and not finished.
+    private var savingTagsOrRating: Set<Int> = []
+    /// Metadata saves in progress per track.
+    private var savingMetadata: [Int: Int] = [:]
     private var updateTimer: Timer?
     private let updateDebounceInterval: TimeInterval = 0.5
     
@@ -172,67 +176,57 @@ class TrackMetadataManager: ObservableObject {
     }
     
     func updateTrackMetadata(trackId: Int, updates: [String: Any]) async throws {
-        print("[TrackMetadataManager] Updating metadata for track \(trackId) with updates: \(updates)")
-        
-        // Check if title is being updated and handle file renaming
-        if let newTitle = updates["title"] as? String,
-           let currentTrack = tracksById[trackId],
-           newTitle != currentTrack.title,
-           !currentTrack.isUrl {
-            
-            print("[TrackMetadataManager] Title changed for track \(trackId), will rename file: '\(currentTrack.title)' -> '\(newTitle)'")
-            
-            // Apply optimistic changes immediately
+        try await updateTracksMetadata(trackIds: [trackId], updates: updates)
+    }
+
+    /// Saves the same `updates` to every track in `trackIds` (one database transaction, one
+    /// track-list publish). A changed title first renames each local track's file.
+    /// See `CollectionService.updateTracksMetadata` for the keys and how to clear a field.
+    func updateTracksMetadata(trackIds: [Int], updates: [String: Any]) async throws {
+        guard !trackIds.isEmpty, !updates.isEmpty else { return }
+        print("[TrackMetadataManager] Updating metadata for \(trackIds.count) track(s) with updates: \(updates)")
+
+        // Optimistic state, shown at once and kept until the tracks carry the new values.
+        for trackId in trackIds {
             var changes = optimisticChanges[trackId] ?? TrackChanges()
             changes.metadataUpdates.merge(updates) { _, new in new }
             optimisticChanges[trackId] = changes
-            
-            // Trigger UI update
-            objectWillChange.send()
-            
-            // First rename the file (this handles title, path, and file metadata)
-            do {
-                try await collectionService.renameFileForTrack(trackId: trackId, newTitle: newTitle)
-                print("[TrackMetadataManager] Successfully renamed file for track \(trackId)")
-                
-                // Now update any remaining metadata (excluding title since it's already updated via file rename)
-                var metadataUpdates = updates
-                metadataUpdates.removeValue(forKey: "title")
-                
-                if !metadataUpdates.isEmpty {
-                    try await collectionService.updateTrackMetadata(trackId: trackId, updates: metadataUpdates)
-                    print("[TrackMetadataManager] Successfully updated remaining metadata for track \(trackId)")
-                }
-                
-                // Clear optimistic changes after successful completion
-                optimisticChanges.removeValue(forKey: trackId)
-                objectWillChange.send()
-                
-            } catch {
-                print("[TrackMetadataManager] Failed to rename file or update metadata for track \(trackId): \(error)")
-                // Clear optimistic changes on error
-                optimisticChanges.removeValue(forKey: trackId)
-                objectWillChange.send()
-                throw error
+            savingMetadata[trackId, default: 0] += 1
+        }
+        objectWillChange.send()
+
+        defer {
+            for trackId in trackIds {
+                let remaining = (savingMetadata[trackId] ?? 1) - 1
+                savingMetadata[trackId] = remaining > 0 ? remaining : nil
             }
-        } else {
-            // Apply optimistic changes immediately
-            var changes = optimisticChanges[trackId] ?? TrackChanges()
-            changes.metadataUpdates.merge(updates) { _, new in new }
-            optimisticChanges[trackId] = changes
-            
-            // Trigger UI update
-            objectWillChange.send()
-            
-            // Execute update immediately for metadata changes
-            try await collectionService.updateTrackMetadata(trackId: trackId, updates: updates)
-            
-            // Clear optimistic changes after successful completion
-            optimisticChanges.removeValue(forKey: trackId)
+            dropSettledChanges(for: trackIds, onlyIfShown: true)
             objectWillChange.send()
         }
+
+        do {
+            if let newTitle = updates["title"] as? String {
+                for trackId in trackIds {
+                    guard let track = tracksById[trackId], track.title != newTitle, !track.isUrl else { continue }
+                    print("[TrackMetadataManager] Title changed for track \(trackId), renaming file: '\(track.title)' -> '\(newTitle)'")
+                    try await collectionService.renameFileForTrack(trackId: trackId, newTitle: newTitle)
+                }
+            }
+            // Renamed tracks already have their title; writing it again is harmless.
+            try await collectionService.updateTracksMetadata(trackIds: trackIds, updates: updates)
+        } catch {
+            print("[TrackMetadataManager] Failed to update metadata: \(error)")
+            // Revert to the stored values (pending tag or rating edits stay).
+            for trackId in trackIds {
+                optimisticChanges[trackId]?.metadataUpdates = [:]
+                if optimisticChanges[trackId]?.isEmpty == true {
+                    optimisticChanges.removeValue(forKey: trackId)
+                }
+            }
+            throw error
+        }
     }
-    
+
     // MARK: - Private Methods
     private func handleTracksUpdate(_ newTracks: [Track]) {
         print("[TrackMetadataManager] Received tracks update: \(newTracks.count) tracks")
@@ -247,13 +241,30 @@ class TrackMetadataManager: ObservableObject {
         // Update base tracks
         tracks = newTracks
         
-        // Clear optimistic changes for tracks that have been successfully updated
-        // This prevents stale optimistic state from persisting
-        let updatedTrackIds = Set(newTracks.compactMap { $0.id })
-        optimisticChanges = optimisticChanges.filter { !updatedTrackIds.contains($0.key) }
+        // Drop optimistic state the tracks now show, or that no save will bring. An edit
+        // still being saved stays, so an unrelated update does not flash the old value.
+        dropSettledChanges(for: Array(optimisticChanges.keys))
         
         // Trigger UI update only if tracks actually changed
         objectWillChange.send()
+    }
+
+    private func isSaving(_ trackId: Int) -> Bool {
+        pendingUpdates[trackId] != nil || savingTagsOrRating.contains(trackId) || savingMetadata[trackId] != nil
+    }
+
+    /// Removes the optimistic changes of `trackIds` that the tracks already show, or (unless
+    /// `onlyIfShown`) that are no longer being saved. A save that just finished passes
+    /// `onlyIfShown`: its new tracks may arrive a moment later, and dropping the edit before
+    /// they do would flash the old value.
+    private func dropSettledChanges(for trackIds: [Int], onlyIfShown: Bool = false) {
+        for trackId in trackIds {
+            guard let changes = optimisticChanges[trackId] else { continue }
+            let shown = tracksById[trackId].map { applyChanges(to: $0, changes: changes) == $0 } ?? true
+            if shown || (!onlyIfShown && !isSaving(trackId)) {
+                optimisticChanges.removeValue(forKey: trackId)
+            }
+        }
     }
 
     /// Apply a completed waveform without publishing the full track list (avoids table rebuilds).
@@ -300,6 +311,12 @@ class TrackMetadataManager: ObservableObject {
         
         let updates = pendingUpdates
         pendingUpdates.removeAll()
+        savingTagsOrRating.formUnion(updates.keys)
+        defer {
+            savingTagsOrRating.subtract(updates.keys)
+            dropSettledChanges(for: Array(updates.keys), onlyIfShown: true)
+            objectWillChange.send()
+        }
         
         do {
             // Group updates by type for efficient batch processing
@@ -346,48 +363,19 @@ class TrackMetadataManager: ObservableObject {
     }
     
     private func applyChanges(to track: Track, changes: TrackChanges) -> Track {
-        var newTags = Set(track.generalTags)
-        newTags.formUnion(changes.addedTags)
-        newTags.subtract(changes.removedTags)
-        
-        let finalTags = Array(newTags).sorted { $0.lowercased() < $1.lowercased() }
-        let finalRating = changes.newRating ?? track.rating
-        
-        // Apply metadata updates
-        let updatedTitle = changes.metadataUpdates["title"] as? String ?? track.title
-        let updatedArtist = changes.metadataUpdates["artist"] as? String ?? track.artist
-        let updatedAlbum = changes.metadataUpdates["album"] as? String ?? track.album
-        let updatedAlbumArtist = changes.metadataUpdates["albumArtist"] as? String ?? track.albumArtist
-        let updatedComposer = changes.metadataUpdates["composer"] as? String ?? track.composer
-        let updatedGenre = changes.metadataUpdates["genre"] as? String ?? track.genre
-        let updatedYear = changes.metadataUpdates["year"] as? Int ?? track.year
-        let updatedTrackNumber = changes.metadataUpdates["trackNumber"] as? Int ?? track.trackNumber
-        let updatedDiscNumber = changes.metadataUpdates["discNumber"] as? Int ?? track.discNumber
-        let updatedBpm = changes.metadataUpdates["bpm"] as? Int ?? track.bpm
-        let updatedComment = changes.metadataUpdates["comment"] as? String ?? track.comment
-        let updatedGeneralTags = changes.metadataUpdates["generalTags"] as? [String] ?? finalTags
-        
-        return Track(
-            id: track.id,
-            title: updatedTitle,
-            artist: updatedArtist,
-            album: updatedAlbum,
-            albumArtist: updatedAlbumArtist,
-            composer: updatedComposer,
-            genre: updatedGenre,
-            year: updatedYear,
-            trackNumber: updatedTrackNumber,
-            discNumber: updatedDiscNumber,
-            bpm: updatedBpm,
-            path: track.path,
-            isUrl: track.isUrl,
-            duration: track.duration,
-            timeMarkers: track.timeMarkers,
-            waveformStatus: track.waveformStatus,
-            rating: finalRating,
-            comment: updatedComment,
-            generalTags: updatedGeneralTags
-        )
+        var updates = changes.metadataUpdates
+        if let rating = changes.newRating {
+            updates["rating"] = rating
+        }
+        // Tags set by a metadata edit win over added and removed ones.
+        if updates["generalTags"] == nil, !changes.addedTags.isEmpty || !changes.removedTags.isEmpty {
+            let current = Set(track.generalTags)
+            let tags = current.union(changes.addedTags).subtracting(changes.removedTags)
+            if tags != current {
+                updates["generalTags"] = Array(tags).sorted { $0.lowercased() < $1.lowercased() }
+            }
+        }
+        return updates.isEmpty ? track : track.withUpdates(updates)
     }
 }
 
@@ -397,4 +385,8 @@ private struct TrackChanges {
     var removedTags: Set<String> = []
     var newRating: Int?
     var metadataUpdates: [String: Any] = [:]
+
+    var isEmpty: Bool {
+        addedTags.isEmpty && removedTags.isEmpty && newRating == nil && metadataUpdates.isEmpty
+    }
 }

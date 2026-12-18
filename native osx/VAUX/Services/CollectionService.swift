@@ -114,10 +114,16 @@ class CollectionService: ObservableObject {
         return _collectionGeneration
     }
 
+    /// Sent (synchronously, on the thread that opened or closed the collection) with the new
+    /// generation, so background work for the previous collection can be cancelled at once.
+    let collectionGenerationDidChange = PassthroughSubject<Int, Never>()
+
     private func bumpCollectionGeneration() {
         collectionGenerationLock.lock()
         _collectionGeneration &+= 1
+        let generation = _collectionGeneration
         collectionGenerationLock.unlock()
+        collectionGenerationDidChange.send(generation)
     }
 
     func makePlaylistPathLookup() -> PlaylistPathLookup {
@@ -147,6 +153,9 @@ class CollectionService: ObservableObject {
     var pendingWaveformTrackIds: [Int] = []
     
     private var database: OpaquePointer?
+    /// Prepared statements reused for bulk writes (waveform batches, imports). Used and
+    /// finalized on `databaseQueue` only; `closeCollection` hands them back to it.
+    private var cachedStatements: [String: OpaquePointer] = [:]
     private var activeCollectionDefinition: CollectionDefinition?
     private var localCollectionRootFolders: [String] = []
     private var securityScopedURL: URL?
@@ -241,6 +250,15 @@ class CollectionService: ObservableObject {
     func closeCollection() {
         if let db = database {
             sqlite3_update_hook(db, nil, nil)
+            // `sqlite3_close_v2` keeps the connection alive until its statements are finalized,
+            // which happens on the database queue, after any write still using them.
+            let statements = Array(cachedStatements.values)
+            cachedStatements.removeAll()
+            if !statements.isEmpty {
+                databaseQueue.async {
+                    for statement in statements { sqlite3_finalize(statement) }
+                }
+            }
             sqlite3_close_v2(db)
             database = nil
         }
@@ -608,212 +626,232 @@ class CollectionService: ObservableObject {
         return result
     }
 
-    /// Adds a local file to the database. Returns the inserted Track.
-    func addLocalFile(at absolutePath: String) async throws -> Track {
-        return try await withCheckedThrowingContinuation { continuation in
-            databaseQueue.async {
-                do {
-                    guard let db = self.database else { 
-                        continuation.resume(throwing: CollectionError.databaseNotOpen)
-                        return 
-                    }
-                    if self.isReadOnlyMode { 
-                        continuation.resume(throwing: CollectionError.queryFailed(message: "Cannot add in read-only mode."))
-                        return 
-                    }
+    /// What an import reads from an audio file before touching the database.
+    private struct ImportedFileInfo {
+        let normalizedPath: String
+        let title: String
+        let durationMs: Int
+        let meta: (title: String?, artist: String?, album: String?, albumArtist: String?, composer: String?, genre: String?, year: Int?, trackNumber: Int?, discNumber: Int?, bpm: Int?)
+    }
 
-                    let fm = FileManager.default
-                    guard fm.fileExists(atPath: absolutePath) else { 
-                        continuation.resume(throwing: CollectionError.queryFailed(message: "File not found at path: \(absolutePath)"))
-                        return 
-                    }
+    /// Audio files are read (AVFoundation) here, never on the database queue.
+    private static let importReadQueue = DispatchQueue(label: "com.vaux.import.read", qos: .utility, attributes: .concurrent)
+    /// Files read in parallel during an import.
+    private static let importReadConcurrency = 2
+    /// Files inserted per transaction during an import.
+    private static let importBatchSize = 32
 
-                    // Compute duration and extract metadata via AVFoundation
-                    let url = URL(fileURLWithPath: absolutePath)
-                    let asset = AVURLAsset(url: url)
-                    let durationSeconds = CMTimeGetSeconds(asset.duration)
-                    let durationMs = durationSeconds.isFinite && durationSeconds > 0 ? Int(durationSeconds * 1000) : 0
-                    let meta = self.extractAudioMetadata(from: asset)
+    /// Reads duration and tags of one file. No database access.
+    private func readImportedFileInfo(at absolutePath: String) throws -> ImportedFileInfo {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: absolutePath) else {
+            throw CollectionError.queryFailed(message: "File not found at path: \(absolutePath)")
+        }
+        guard !absolutePath.isEmpty else {
+            throw CollectionError.queryFailed(message: "Path is empty")
+        }
+        // Compute duration and extract metadata via AVFoundation
+        let url = URL(fileURLWithPath: absolutePath)
+        let asset = AVURLAsset(url: url)
+        let durationSeconds = CMTimeGetSeconds(asset.duration)
+        let durationMs = durationSeconds.isFinite && durationSeconds > 0 ? Int(durationSeconds * 1000) : 0
+        let meta = extractAudioMetadata(from: asset)
 
-                    // Let's first check the actual database schema to understand the column order
-                    let schemaQuery = "PRAGMA table_info(\(self.tableMusic))"
-                    var schemaStatement: OpaquePointer?
-                    var columnOrder: [String] = []
-                    
-                    if sqlite3_prepare_v2(db, schemaQuery, -1, &schemaStatement, nil) == SQLITE_OK {
-                        defer { sqlite3_finalize(schemaStatement) }
-                        while sqlite3_step(schemaStatement) == SQLITE_ROW {
-                            let columnName = String(cString: sqlite3_column_text(schemaStatement, 1))
-                            columnOrder.append(columnName)
-                        }
-                    }
-                    
-                    print("🔍 [CollectionService] Database schema column order: \(columnOrder)")
-                    
-                    // Explicit INSERT with all relevant columns to ensure correct mapping
-                    let insertSQL = """
-                        INSERT INTO \(self.tableMusic) (
-                            \(self.columnTitle), \(self.columnArtist), \(self.columnAlbum), \(self.columnAlbumArtist), \(self.columnComposer), \(self.columnGenre), \(self.columnYear), \(self.columnTrackNumber), \(self.columnDiscNumber), \(self.columnBpm), \(self.columnPath), \(self.columnIsUrl), \(self.columnDuration), \(self.columnTimeMarkers), \(self.columnRating), \(self.columnComment), \(self.columnGeneralTags), \(self.columnDateAdded)
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '[]', 0, '', '[]', ?)
-                    """
-                    print("🔍 [CollectionService] addLocalFile - SQL: \(insertSQL)")
-                    var stmt: OpaquePointer?
-                    let prepareResult = sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil)
-                    guard prepareResult == SQLITE_OK else {
-                        let err = String(cString: sqlite3_errmsg(db))
-                        print("❌ [CollectionService] SQL prepare failed with result \(prepareResult): \(err)")
-                        continuation.resume(throwing: CollectionError.queryFailed(message: err))
-                        return
-                    }
-                    defer { sqlite3_finalize(stmt) }
-                    
-                    // Bind basics
-                    let filenameTitle = URL(fileURLWithPath: absolutePath).deletingPathExtension().lastPathComponent
-                    let title = meta.title ?? filenameTitle
-                    print("🔍 [CollectionService] addLocalFile - title: '\(title)', path: '\(absolutePath)'")
-                    print("🔍 [CollectionService] addLocalFile - path length: \(absolutePath.count), isEmpty: \(absolutePath.isEmpty)")
-                    
-                    // Check if path is valid
-                    guard !absolutePath.isEmpty else {
-                        continuation.resume(throwing: CollectionError.queryFailed(message: "Path is empty"))
-                        return
-                    }
-                    
-                    // Normalize the path to handle any encoding issues
-                    let normalizedPath = (absolutePath as NSString).standardizingPath
-                    print("🔍 [CollectionService] addLocalFile - normalized path: '\(normalizedPath)'")
-                    
-                    // Verify the file still exists after normalization
-                    guard fm.fileExists(atPath: normalizedPath) else {
-                        continuation.resume(throwing: CollectionError.queryFailed(message: "File not found after path normalization: \(normalizedPath)"))
-                        return
-                    }
-                    
-                    // Convert to relative path for storage (like existing tracks)
-                    let relativePath = self.convertToRelativePath(normalizedPath)
-                    print("🔍 [CollectionService] Converting to relative path: '\(relativePath)'")
-                    
-                    print("🔍 [CollectionService] Binding parameters:")
-                    print("  - Parameter 1 (title): '\(title)'")
-                    print("  - Parameter 2 (artist): '\(meta.artist ?? "Unknown")")
-                    print("  - Parameter 3 (album): '\(meta.album ?? "Unknown")")
-                    print("  - Parameter 4 (albumArtist): '\(meta.albumArtist ?? "")'")
-                    print("  - Parameter 5 (composer): '\(meta.composer ?? "")'")
-                    print("  - Parameter 6 (genre): '\(meta.genre ?? "")'")
-                    print("  - Parameter 7 (year): \(meta.year ?? -1)")
-                    print("  - Parameter 8 (trackNumber): \(meta.trackNumber ?? -1)")
-                    print("  - Parameter 9 (discNumber): \(meta.discNumber ?? -1)")
-                    print("  - Parameter 10 (bpm): \(meta.bpm ?? -1)")
-                    print("  - Parameter 11 (path): '\(relativePath)'")
-                    print("  - Parameter 12 (duration): \(durationMs)")
-                    
-                    // 1 title
-                    title.withCString { sqlite3_bind_text(stmt, 1, $0, -1, self.SQLITE_TRANSIENT) }
-                    // 2 artist
-                    if let v = meta.artist { v.withCString { sqlite3_bind_text(stmt, 2, $0, -1, self.SQLITE_TRANSIENT) } } else { "Unknown".withCString { sqlite3_bind_text(stmt, 2, $0, -1, self.SQLITE_TRANSIENT) } }
-                    // 3 album
-                    if let v = meta.album { v.withCString { sqlite3_bind_text(stmt, 3, $0, -1, self.SQLITE_TRANSIENT) } } else { "Unknown".withCString { sqlite3_bind_text(stmt, 3, $0, -1, self.SQLITE_TRANSIENT) } }
-                    // 4 albumArtist
-                    if let v = meta.albumArtist { v.withCString { sqlite3_bind_text(stmt, 4, $0, -1, self.SQLITE_TRANSIENT) } } else { sqlite3_bind_null(stmt, 4) }
-                    // 5 composer
-                    if let v = meta.composer { v.withCString { sqlite3_bind_text(stmt, 5, $0, -1, self.SQLITE_TRANSIENT) } } else { sqlite3_bind_null(stmt, 5) }
-                    // 6 genre
-                    if let v = meta.genre { v.withCString { sqlite3_bind_text(stmt, 6, $0, -1, self.SQLITE_TRANSIENT) } } else { sqlite3_bind_null(stmt, 6) }
-                    // 7 year
-                    if let v = meta.year { sqlite3_bind_int(stmt, 7, Int32(v)) } else { sqlite3_bind_null(stmt, 7) }
-                    // 8 trackNumber
-                    if let v = meta.trackNumber { sqlite3_bind_int(stmt, 8, Int32(v)) } else { sqlite3_bind_null(stmt, 8) }
-                    // 9 discNumber
-                    if let v = meta.discNumber { sqlite3_bind_int(stmt, 9, Int32(v)) } else { sqlite3_bind_null(stmt, 9) }
-                    // 10 bpm
-                    if let v = meta.bpm { sqlite3_bind_int(stmt, 10, Int32(v)) } else { sqlite3_bind_null(stmt, 10) }
-                    // 11 path
-                    relativePath.withCString { sqlite3_bind_text(stmt, 11, $0, -1, self.SQLITE_TRANSIENT) }
-                    // 12 duration
-                    sqlite3_bind_int(stmt, 12, Int32(durationMs))
-                    // 13 dateAdded
-                    let currentDate = ISO8601DateFormatter().string(from: Date())
-                    currentDate.withCString { sqlite3_bind_text(stmt, 13, $0, -1, self.SQLITE_TRANSIENT) }
+        // Normalize the path to handle any encoding issues
+        let normalizedPath = (absolutePath as NSString).standardizingPath
+        guard fm.fileExists(atPath: normalizedPath) else {
+            throw CollectionError.queryFailed(message: "File not found after path normalization: \(normalizedPath)")
+        }
+        let filenameTitle = url.deletingPathExtension().lastPathComponent
+        return ImportedFileInfo(normalizedPath: normalizedPath, title: meta.title ?? filenameTitle, durationMs: durationMs, meta: meta)
+    }
 
-                    let stepResult = sqlite3_step(stmt)
-                    guard stepResult == SQLITE_DONE else {
-                        let err = String(cString: sqlite3_errmsg(db))
-                        print("❌ [CollectionService] SQL step failed with result \(stepResult): \(err)")
-                        continuation.resume(throwing: CollectionError.queryFailed(message: err))
-                        return
+    /// Reads several files off the database queue, a bounded number at a time. Results keep the input order.
+    private func readImportedFileInfos(at paths: [String]) async -> [Result<ImportedFileInfo, Error>] {
+        await withCheckedContinuation { continuation in
+            Self.importReadQueue.async {
+                var results = [Result<ImportedFileInfo, Error>?](repeating: nil, count: paths.count)
+                let lock = NSLock()
+                let stripes = min(Self.importReadConcurrency, paths.count)
+                DispatchQueue.concurrentPerform(iterations: stripes) { stripe in
+                    var index = stripe
+                    while index < paths.count {
+                        let result = Result { try self.readImportedFileInfo(at: paths[index]) }
+                        lock.lock()
+                        results[index] = result
+                        lock.unlock()
+                        index += stripes
                     }
-                    let newId = Int(sqlite3_last_insert_rowid(db))
-                    
-                    // Verify the insertion by reading back the track
-                    let verifySQL = "SELECT * FROM \(self.tableMusic) WHERE \(self.columnId) = ?"
-                    var verifyStmt: OpaquePointer?
-                    if sqlite3_prepare_v2(db, verifySQL, -1, &verifyStmt, nil) == SQLITE_OK {
-                        defer { sqlite3_finalize(verifyStmt) }
-                        sqlite3_bind_int64(verifyStmt, 1, Int64(newId))
-                        if sqlite3_step(verifyStmt) == SQLITE_ROW {
-                            let storedTitle = String(cString: sqlite3_column_text(verifyStmt, 1))
-                            let storedArtist = String(cString: sqlite3_column_text(verifyStmt, 2))
-                            let storedAlbum = String(cString: sqlite3_column_text(verifyStmt, 3))
-                            let storedPath = String(cString: sqlite3_column_text(verifyStmt, 11))
-                            print("🔍 [CollectionService] Verification - stored data for ID \(newId):")
-                            print("  - Title: '\(storedTitle)'")
-                            print("  - Artist: '\(storedArtist)'")
-                            print("  - Album: '\(storedAlbum)'")
-                            print("  - Path: '\(storedPath)'")
-                            if storedPath != relativePath {
-                                print("❌ [CollectionService] PATH MISMATCH! Expected: '\(relativePath)', Stored: '\(storedPath)'")
-                            }
-                        }
-                    }
-
-                    let inserted = Track(
-                        id: newId,
-                        title: title,
-                        artist: meta.artist ?? "Unknown",
-                        album: meta.album ?? "Unknown",
-                        albumArtist: meta.albumArtist,
-                        composer: meta.composer,
-                        genre: meta.genre,
-                        year: meta.year,
-                        trackNumber: meta.trackNumber,
-                        discNumber: meta.discNumber,
-                        bpm: meta.bpm,
-                        path: relativePath,
-                        isUrl: false,
-                        duration: durationMs,
-                        timeMarkers: [],
-                        waveformStatus: .missing,
-                        rating: 0,
-                        comment: "",
-                        generalTags: [],
-                        dateAdded: Date()
-                    )
-                    // Queue waveform processing
-                    self.pendingWaveformTrackIds.append(newId)
-                    continuation.resume(returning: inserted)
-                } catch {
-                    continuation.resume(throwing: error)
                 }
+                continuation.resume(returning: results.map { $0! })
             }
         }
     }
 
+    private var importInsertSQL: String {
+        """
+        INSERT INTO \(tableMusic) (
+            \(columnTitle), \(columnArtist), \(columnAlbum), \(columnAlbumArtist), \(columnComposer), \(columnGenre), \(columnYear), \(columnTrackNumber), \(columnDiscNumber), \(columnBpm), \(columnPath), \(columnIsUrl), \(columnDuration), \(columnTimeMarkers), \(columnRating), \(columnComment), \(columnGeneralTags), \(columnDateAdded)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '[]', 0, '', '[]', ?)
+        """
+    }
+
+    /// Inserts already-read files in one transaction with one prepared statement. Database queue only.
+    /// Each file succeeds or fails on its own, as when they were added one by one.
+    private func insertImportedFilesSync(_ infos: [ImportedFileInfo], db: OpaquePointer) -> [Result<Track, Error>] {
+        let began = infos.count > 1 && sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK
+        let dateAdded = Date()
+        let dateAddedText = ISO8601DateFormatter().string(from: dateAdded)
+        var results: [Result<Track, Error>] = []
+        results.reserveCapacity(infos.count)
+        for info in infos {
+            results.append(Result {
+                let stmt = try self.cachedStatement(self.importInsertSQL, db: db)
+                defer { sqlite3_reset(stmt) }
+                let meta = info.meta
+                // Convert to relative path for storage (like existing tracks)
+                let relativePath = self.convertToRelativePath(info.normalizedPath)
+                // 1 title
+                info.title.withCString { sqlite3_bind_text(stmt, 1, $0, -1, self.SQLITE_TRANSIENT) }
+                // 2 artist
+                (meta.artist ?? "Unknown").withCString { sqlite3_bind_text(stmt, 2, $0, -1, self.SQLITE_TRANSIENT) }
+                // 3 album
+                (meta.album ?? "Unknown").withCString { sqlite3_bind_text(stmt, 3, $0, -1, self.SQLITE_TRANSIENT) }
+                // 4 albumArtist
+                if let v = meta.albumArtist { v.withCString { sqlite3_bind_text(stmt, 4, $0, -1, self.SQLITE_TRANSIENT) } } else { sqlite3_bind_null(stmt, 4) }
+                // 5 composer
+                if let v = meta.composer { v.withCString { sqlite3_bind_text(stmt, 5, $0, -1, self.SQLITE_TRANSIENT) } } else { sqlite3_bind_null(stmt, 5) }
+                // 6 genre
+                if let v = meta.genre { v.withCString { sqlite3_bind_text(stmt, 6, $0, -1, self.SQLITE_TRANSIENT) } } else { sqlite3_bind_null(stmt, 6) }
+                // 7 year
+                if let v = meta.year { sqlite3_bind_int(stmt, 7, Int32(v)) } else { sqlite3_bind_null(stmt, 7) }
+                // 8 trackNumber
+                if let v = meta.trackNumber { sqlite3_bind_int(stmt, 8, Int32(v)) } else { sqlite3_bind_null(stmt, 8) }
+                // 9 discNumber
+                if let v = meta.discNumber { sqlite3_bind_int(stmt, 9, Int32(v)) } else { sqlite3_bind_null(stmt, 9) }
+                // 10 bpm
+                if let v = meta.bpm { sqlite3_bind_int(stmt, 10, Int32(v)) } else { sqlite3_bind_null(stmt, 10) }
+                // 11 path
+                relativePath.withCString { sqlite3_bind_text(stmt, 11, $0, -1, self.SQLITE_TRANSIENT) }
+                // 12 duration
+                sqlite3_bind_int(stmt, 12, Int32(info.durationMs))
+                // 13 dateAdded
+                dateAddedText.withCString { sqlite3_bind_text(stmt, 13, $0, -1, self.SQLITE_TRANSIENT) }
+
+                let stepResult = sqlite3_step(stmt)
+                guard stepResult == SQLITE_DONE else {
+                    let err = String(cString: sqlite3_errmsg(db))
+                    print("❌ [CollectionService] SQL step failed with result \(stepResult): \(err)")
+                    throw CollectionError.queryFailed(message: err)
+                }
+                let newId = Int(sqlite3_last_insert_rowid(db))
+                // Queue waveform processing
+                self.pendingWaveformTrackIds.append(newId)
+                return Track(
+                    id: newId,
+                    title: info.title,
+                    artist: meta.artist ?? "Unknown",
+                    album: meta.album ?? "Unknown",
+                    albumArtist: meta.albumArtist,
+                    composer: meta.composer,
+                    genre: meta.genre,
+                    year: meta.year,
+                    trackNumber: meta.trackNumber,
+                    discNumber: meta.discNumber,
+                    bpm: meta.bpm,
+                    path: relativePath,
+                    isUrl: false,
+                    duration: info.durationMs,
+                    timeMarkers: [],
+                    waveformStatus: .missing,
+                    rating: 0,
+                    comment: "",
+                    generalTags: [],
+                    dateAdded: dateAdded
+                )
+            })
+        }
+        if began, sqlite3_exec(db, "COMMIT", nil, nil, nil) != SQLITE_OK {
+            let err = String(cString: sqlite3_errmsg(db))
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            self.pendingWaveformTrackIds.removeAll { id in results.contains { (try? $0.get().id) == id } }
+            return infos.map { _ in .failure(CollectionError.queryFailed(message: err)) }
+        }
+        return results
+    }
+
+    /// Inserts read files into the collection that was open at `generation`; fails with
+    /// `CancellationError` if another collection has been opened since.
+    private func insertImportedFiles(_ infos: [ImportedFileInfo], generation: Int) async throws -> [Result<Track, Error>] {
+        guard !infos.isEmpty else { return [] }
+        return try await withCheckedThrowingContinuation { continuation in
+            databaseQueue.async {
+                guard generation == self.collectionGeneration else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                guard let db = self.database else {
+                    continuation.resume(throwing: CollectionError.databaseNotOpen)
+                    return
+                }
+                if self.isReadOnlyMode {
+                    continuation.resume(throwing: CollectionError.queryFailed(message: "Cannot add in read-only mode."))
+                    return
+                }
+                continuation.resume(returning: self.insertImportedFilesSync(infos, db: db))
+            }
+        }
+    }
+
+    /// Adds a local file to the database. Returns the inserted Track.
+    /// The file is read outside the database queue; only the insert runs on it.
+    func addLocalFile(at absolutePath: String) async throws -> Track {
+        let generation = collectionGeneration
+        guard database != nil else { throw CollectionError.databaseNotOpen }
+        guard let read = await readImportedFileInfos(at: [absolutePath]).first else {
+            throw CollectionError.invalidData
+        }
+        let info = try read.get()
+        guard let inserted = try await insertImportedFiles([info], generation: generation).first else {
+            throw CollectionError.invalidData
+        }
+        return try inserted.get()
+    }
+
     /// Recursively import all audio files under a root folder into the current database.
+    /// Files are read off the database queue (a few at a time) and inserted in batches.
+    /// Stops with `CancellationError` when the task is cancelled or another collection is opened.
     func importAllAudioFilesUnderRoot(rootFolderPath: String) async throws {
         print("[Import] Starting import under root: \(rootFolderPath)")
         guard let _ = database else { throw CollectionError.databaseNotOpen }
+        let generation = collectionGeneration
         var files: [String] = []
         findAudioFilesRecursively(in: rootFolderPath, into: &files)
+        files.sort()
         print("[Import] Found \(files.count) audio files")
-        for p in files.sorted() {
-            do {
-                print("[Import] Adding: \(p)")
-                _ = try await addLocalFile(at: p)
-            } catch {
-                print("[Import] Failed to add \(p): \(error)")
+        var imported = 0
+        var start = 0
+        while start < files.count {
+            try Task.checkCancellation()
+            guard generation == collectionGeneration else { throw CancellationError() }
+            let chunk = Array(files[start..<min(start + Self.importBatchSize, files.count)])
+            start += chunk.count
+            var infos: [ImportedFileInfo] = []
+            for (path, read) in zip(chunk, await readImportedFileInfos(at: chunk)) {
+                switch read {
+                case .success(let info): infos.append(info)
+                case .failure(let error): print("[Import] Failed to add \(path): \(error)")
+                }
+            }
+            for result in try await insertImportedFiles(infos, generation: generation) {
+                if case .failure(let error) = result {
+                    print("[Import] Failed to add a file: \(error)")
+                } else {
+                    imported += 1
+                }
             }
         }
-        print("[Import] Import complete")
+        print("[Import] Import complete: \(imported) of \(files.count) files added")
     }
 
     // MARK: - Metadata Extraction
@@ -1505,11 +1543,61 @@ class CollectionService: ObservableObject {
         }
     }
 
+    /// Stores finished analyses in one transaction and applies them to the UI in one main-thread
+    /// hop. Nothing is written or applied when `generation` is no longer the open collection's.
+    /// Fire and forget: the caller (an analysis worker) does not wait for the database.
+    func storeWaveformResults(_ results: [(trackId: Int, bins: [Double])], generation: Int) {
+        guard !results.isEmpty else { return }
+        databaseQueue.async {
+            // Opening and closing collections also run on this queue, so the generation
+            // cannot change between this check and the write.
+            guard generation == self.collectionGeneration,
+                  let db = self.database,
+                  !self.isReadOnlyMode else { return }
+            let securityAccess = self.ensureSecurityAccess()
+            defer { if securityAccess { self.stopSecurityAccess() } }
+
+            var stored: [(trackId: Int, bins: [Double])] = []
+            stored.reserveCapacity(results.count)
+            let began = sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK
+            for result in results {
+                do {
+                    try self.upsertWaveformBlob(trackId: result.trackId, bins: result.bins, db: db)
+                    stored.append(result)
+                } catch {
+                    print("[CollectionService] ❌ Failed to save waveform for track \(result.trackId): \(error)")
+                }
+            }
+            if began, sqlite3_exec(db, "COMMIT", nil, nil, nil) != SQLITE_OK {
+                print("[CollectionService] ❌ Waveform batch commit failed: \(String(cString: sqlite3_errmsg(db)))")
+                sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                return
+            }
+            guard !stored.isEmpty else { return }
+            DispatchQueue.main.async {
+                self.applyWaveformCompletions(stored, generation: generation)
+            }
+        }
+    }
+
+    /// `applyWaveformCompletion` for a batch: the missing count is published once.
+    @MainActor
+    func applyWaveformCompletions(_ results: [(trackId: Int, bins: [Double])], generation: Int) {
+        guard generation == collectionGeneration else { return }
+        let before = missingWaveformCount
+        for result in results {
+            applyWaveformCompletion(trackId: result.trackId, bins: result.bins, generation: generation, publishCount: false)
+        }
+        if missingWaveformCount != before {
+            waveformStatus?.missingCount = missingWaveformCount
+        }
+    }
+
     /// Applies a stored waveform to the in-memory track: one indexed update and a counter
     /// change, no scan of the library and no republish of `tracks` (which would rebuild and
     /// re-sort the tables). A result for another collection generation is ignored.
     @MainActor
-    func applyWaveformCompletion(trackId: Int, bins: [Double], generation: Int) {
+    func applyWaveformCompletion(trackId: Int, bins: [Double], generation: Int, publishCount: Bool = true) {
         guard generation == collectionGeneration,
               let index = trackIndexById[trackId],
               _tracks.indices.contains(index),
@@ -1520,7 +1608,9 @@ class CollectionService: ObservableObject {
         tracksById[trackId] = updated
         if previous.needsWaveformAnalysis != updated.needsWaveformAnalysis {
             missingWaveformCount = max(0, missingWaveformCount + (updated.needsWaveformAnalysis ? 1 : -1))
-            waveformStatus?.missingCount = missingWaveformCount
+            if publishCount {
+                waveformStatus?.missingCount = missingWaveformCount
+            }
         }
         waveformDidUpdate.send((trackId, bins, generation))
     }
@@ -1568,21 +1658,36 @@ class CollectionService: ObservableObject {
         return result
     }
 
-    private func upsertWaveformBlob(trackId: Int, bins: [Double], db: OpaquePointer) throws {
-        let blob = WaveformCodec.encode(bins)
-        let sql = """
-            INSERT INTO \(tableWaveforms) (track_id, bins, bin_count, version)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(track_id) DO UPDATE SET
-                bins = excluded.bins,
-                bin_count = excluded.bin_count,
-                version = excluded.version
-            """
+    /// A prepared statement for `sql`, kept until the collection closes. Database queue only.
+    private func cachedStatement(_ sql: String, db: OpaquePointer) throws -> OpaquePointer {
+        if let statement = cachedStatements[sql] {
+            sqlite3_reset(statement)
+            sqlite3_clear_bindings(statement)
+            return statement
+        }
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else {
             throw CollectionError.queryFailed(message: String(cString: sqlite3_errmsg(db)))
         }
-        defer { sqlite3_finalize(statement) }
+        cachedStatements[sql] = statement
+        return statement
+    }
+
+    private var waveformUpsertSQL: String {
+        """
+        INSERT INTO \(tableWaveforms) (track_id, bins, bin_count, version)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(track_id) DO UPDATE SET
+            bins = excluded.bins,
+            bin_count = excluded.bin_count,
+            version = excluded.version
+        """
+    }
+
+    private func upsertWaveformBlob(trackId: Int, bins: [Double], db: OpaquePointer) throws {
+        let blob = WaveformCodec.encode(bins)
+        let statement = try cachedStatement(waveformUpsertSQL, db: db)
+        defer { sqlite3_reset(statement) }
         sqlite3_bind_int64(statement, 1, Int64(trackId))
         let bound = blob.isEmpty ? sqlite3_bind_zeroblob(statement, 2, 0) : blob.withUnsafeBytes { raw in
             sqlite3_bind_blob(statement, 2, raw.baseAddress, Int32(blob.count), SQLITE_TRANSIENT)
@@ -1669,132 +1774,132 @@ class CollectionService: ObservableObject {
         }
     }
     
+    /// Writes `updates` to one track. See `updateTracksMetadata(trackIds:updates:)`.
     func updateTrackMetadata(trackId: Int, updates: [String: Any]) async throws {
+        try await updateTracksMetadata(trackIds: [trackId], updates: updates)
+    }
+
+    /// Writes the same `updates` to every track in `trackIds` in one transaction, then
+    /// publishes the track list once. Keys: title, artist, album, albumArtist, composer,
+    /// genre, year, trackNumber, discNumber, bpm, comment, generalTags. `NSNull()` (or an
+    /// empty string) clears an optional field: album artist, composer, genre and the numbers.
+    func updateTracksMetadata(trackIds: [Int], updates: [String: Any]) async throws {
+        guard !trackIds.isEmpty else { return }
+
+        // nil binds NULL.
+        var setClauses: [String] = []
+        var parameters: [Any?] = []
+        var memoryUpdates: [String: Any] = [:]
+        func optionalText(_ value: Any) -> String? {
+            guard let text = value as? String, !text.isEmpty else { return nil }
+            return text
+        }
+        for (key, value) in updates {
+            let column: String
+            let parameter: Any?
+            switch key {
+            case "title": column = columnTitle; parameter = value as? String ?? ""
+            case "artist": column = columnArtist; parameter = value as? String ?? ""
+            case "album": column = columnAlbum; parameter = value as? String ?? ""
+            case "comment": column = columnComment; parameter = value as? String ?? ""
+            case "albumArtist": column = columnAlbumArtist; parameter = optionalText(value)
+            case "composer": column = columnComposer; parameter = optionalText(value)
+            case "genre": column = columnGenre; parameter = optionalText(value)
+            case "year": column = columnYear; parameter = value as? Int
+            case "trackNumber": column = columnTrackNumber; parameter = value as? Int
+            case "discNumber": column = columnDiscNumber; parameter = value as? Int
+            case "bpm": column = columnBpm; parameter = value as? Int
+            case "generalTags":
+                guard let tags = value as? [String] else { continue }
+                column = columnGeneralTags
+                parameter = tags.joined(separator: ",")
+            default:
+                print("Warning: Unknown metadata field '\(key)' ignored")
+                continue
+            }
+            setClauses.append("\(column) = ?")
+            parameters.append(parameter)
+            // In memory, a cleared field is NSNull (see `Track.withUpdates`).
+            memoryUpdates[key] = parameter ?? NSNull()
+        }
+        guard !setClauses.isEmpty else { return }
+        let query = "UPDATE \(tableMusic) SET \(setClauses.joined(separator: ", ")) WHERE \(columnId) = ?"
+
         return try await withCheckedThrowingContinuation { continuation in
             databaseQueue.async {
-                do {
-                    guard let db = self.database else {
-                        continuation.resume(throwing: CollectionError.databaseNotOpen)
-                        return
-                    }
-                    
-                    if self.isReadOnlyMode {
-                        continuation.resume(throwing: CollectionError.queryFailed(message: "Cannot update metadata in read-only mode. Please ensure the database file is writable."))
-                        return
-                    }
-                    
-                    // First, ensure we're using DELETE journal mode to avoid permission issues
-                    let journalResult = sqlite3_exec(db, "PRAGMA journal_mode = DELETE", nil, nil, nil)
-                    if journalResult != SQLITE_OK {
-                        print("Warning: Could not set journal mode to DELETE for update operation")
-                    }
-                    
-                    // Build dynamic UPDATE query based on provided updates
-                    var setClauses: [String] = []
-                    var parameters: [Any] = []
-                    
-                    for (key, value) in updates {
-                        switch key {
-                        case "title":
-                            setClauses.append("\(self.columnTitle) = ?")
-                            parameters.append(value as? String ?? "")
-                        case "artist":
-                            setClauses.append("\(self.columnArtist) = ?")
-                            parameters.append(value as? String ?? "")
-                        case "album":
-                            setClauses.append("\(self.columnAlbum) = ?")
-                            parameters.append(value as? String ?? "")
-                        case "albumArtist":
-                            setClauses.append("\(self.columnAlbumArtist) = ?")
-                            parameters.append(value as? String)
-                        case "composer":
-                            setClauses.append("\(self.columnComposer) = ?")
-                            parameters.append(value as? String)
-                        case "genre":
-                            setClauses.append("\(self.columnGenre) = ?")
-                            parameters.append(value as? String)
-                        case "year":
-                            setClauses.append("\(self.columnYear) = ?")
-                            parameters.append(value as? Int)
-                        case "trackNumber":
-                            setClauses.append("\(self.columnTrackNumber) = ?")
-                            parameters.append(value as? Int)
-                        case "discNumber":
-                            setClauses.append("\(self.columnDiscNumber) = ?")
-                            parameters.append(value as? Int)
-                        case "bpm":
-                            setClauses.append("\(self.columnBpm) = ?")
-                            parameters.append(value as? Int)
-                        case "comment":
-                            setClauses.append("\(self.columnComment) = ?")
-                            parameters.append(value as? String ?? "")
-                        case "generalTags":
-                            if let tags = value as? [String] {
-                                setClauses.append("\(self.columnGeneralTags) = ?")
-                                parameters.append(tags.joined(separator: ","))
-                            }
-                        default:
-                            print("Warning: Unknown metadata field '\(key)' ignored")
-                            continue
-                        }
-                    }
-                    
-                    guard !setClauses.isEmpty else {
-                        continuation.resume()
-                        return
-                    }
-                    
-                    let query = "UPDATE \(self.tableMusic) SET \(setClauses.joined(separator: ", ")) WHERE \(self.columnId) = ?"
-                    var statement: OpaquePointer?
-                    
-                    let result = sqlite3_prepare_v2(db, query, -1, &statement, nil)
-                    defer { sqlite3_finalize(statement) }
-                    
-                    if result != SQLITE_OK {
-                        let errorMessage = String(cString: sqlite3_errmsg(db))
-                        continuation.resume(throwing: CollectionError.queryFailed(message: errorMessage))
-                        return
-                    }
-                    
-                    // Bind parameters
+                guard let db = self.database else {
+                    continuation.resume(throwing: CollectionError.databaseNotOpen)
+                    return
+                }
+                if self.isReadOnlyMode {
+                    continuation.resume(throwing: CollectionError.queryFailed(message: "Cannot update metadata in read-only mode. Please ensure the database file is writable."))
+                    return
+                }
+
+                // First, ensure we're using DELETE journal mode to avoid permission issues
+                if sqlite3_exec(db, "PRAGMA journal_mode = DELETE", nil, nil, nil) != SQLITE_OK {
+                    print("Warning: Could not set journal mode to DELETE for update operation")
+                }
+
+                var statement: OpaquePointer?
+                guard sqlite3_prepare_v2(db, query, -1, &statement, nil) == SQLITE_OK else {
+                    let message = String(cString: sqlite3_errmsg(db))
+                    sqlite3_finalize(statement)
+                    continuation.resume(throwing: CollectionError.queryFailed(message: message))
+                    return
+                }
+                defer { sqlite3_finalize(statement) }
+
+                let began = trackIds.count > 1 && sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK
+                for trackId in trackIds {
+                    sqlite3_reset(statement)
+                    sqlite3_clear_bindings(statement)
                     for (index, parameter) in parameters.enumerated() {
                         let bindIndex = Int32(index + 1)
-                        if let stringValue = parameter as? String {
-                            sqlite3_bind_text(statement, bindIndex, (stringValue as NSString).utf8String, -1, nil)
-                        } else if let intValue = parameter as? Int {
-                            sqlite3_bind_int(statement, bindIndex, Int32(intValue))
-                        } else if parameter is NSNull {
+                        if let text = parameter as? String {
+                            sqlite3_bind_text(statement, bindIndex, text, -1, self.SQLITE_TRANSIENT)
+                        } else if let number = parameter as? Int {
+                            sqlite3_bind_int64(statement, bindIndex, Int64(number))
+                        } else {
                             sqlite3_bind_null(statement, bindIndex)
                         }
                     }
-                    
-                    // Bind track ID
                     sqlite3_bind_int64(statement, Int32(parameters.count + 1), Int64(trackId))
-                    
-                    let stepResult = sqlite3_step(statement)
-                    if stepResult != SQLITE_DONE {
-                        let errorMessage = String(cString: sqlite3_errmsg(db))
-                        continuation.resume(throwing: CollectionError.queryFailed(message: errorMessage))
+                    if sqlite3_step(statement) != SQLITE_DONE {
+                        let message = String(cString: sqlite3_errmsg(db))
+                        if began { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) }
+                        continuation.resume(throwing: CollectionError.queryFailed(message: message))
                         return
                     }
-                    
-                    // Update the track in the local array on the main thread.
-                    // Assign a new array so @Published emits; subscript-only mutation may not notify $tracks subscribers.
-                    Task { @MainActor in
-                        if let index = self.tracks.firstIndex(where: { $0.id == trackId }) {
-                            var updatedTracks = self.tracks
-                            updatedTracks[index] = updatedTracks[index].withUpdates(updates)
-                            self.tracks = updatedTracks
-                        }
-                    }
-                    
-                    print("Updated metadata for track \(trackId) with updates: \(updates)")
+                }
+                if began, sqlite3_exec(db, "COMMIT", nil, nil, nil) != SQLITE_OK {
+                    let message = String(cString: sqlite3_errmsg(db))
+                    sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                    continuation.resume(throwing: CollectionError.queryFailed(message: message))
+                    return
+                }
+
+                print("Updated metadata for \(trackIds.count) track(s) with updates: \(updates)")
+                // One publish for the whole batch, before the caller resumes.
+                DispatchQueue.main.async {
+                    self.applyMetadataUpdatesInMemory(trackIds: trackIds, updates: memoryUpdates)
                     continuation.resume()
-                } catch {
-                    continuation.resume(throwing: error)
                 }
             }
         }
+    }
+
+    private func applyMetadataUpdatesInMemory(trackIds: [Int], updates: [String: Any]) {
+        var updatedTracks = _tracks
+        var changed = false
+        for trackId in trackIds {
+            guard let index = trackIndexById[trackId], updatedTracks.indices.contains(index),
+                  updatedTracks[index].id == trackId else { continue }
+            updatedTracks[index] = updatedTracks[index].withUpdates(updates)
+            changed = true
+        }
+        // Assign a new array so the track list is published.
+        if changed { tracks = updatedTracks }
     }
 
     // MARK: - Global Tags Persistence
@@ -3683,10 +3788,23 @@ class CollectionService: ObservableObject {
         sqlite3_update_hook(db, CollectionService.autoBackupUpdateHook, Unmanaged.passUnretained(self).toOpaque())
     }
     
+    /// One pending backup check at a time: a batch of row writes queues one check, not one per row.
+    private let autoBackupCheckLock = NSLock()
+    private var isAutoBackupCheckQueued = false
+
     private func enqueueAutoBackupAfterMutation() {
         if isPerformingAutoBackup { return }
+        autoBackupCheckLock.lock()
+        let alreadyQueued = isAutoBackupCheckQueued
+        isAutoBackupCheckQueued = true
+        autoBackupCheckLock.unlock()
+        guard !alreadyQueued else { return }
         databaseQueue.async { [weak self] in
-            self?.runThrottledAutoBackupIfNeeded()
+            guard let self else { return }
+            self.autoBackupCheckLock.lock()
+            self.isAutoBackupCheckQueued = false
+            self.autoBackupCheckLock.unlock()
+            self.runThrottledAutoBackupIfNeeded()
         }
     }
     

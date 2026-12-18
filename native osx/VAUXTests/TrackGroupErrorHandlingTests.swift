@@ -143,7 +143,8 @@ class TrackGroupErrorHandlingTests: XCTestCase {
             _ = try await service.createGroup(trackIds: [-1, -2])
             XCTFail("Should have thrown invalidTrackIds error")
         } catch TrackGroupError.invalidTrackIds(let ids) {
-            XCTAssertEqual(ids, [-1, -2])
+            // The service may deduplicate IDs through a Set, so order is not guaranteed.
+            XCTAssertEqual(Set(ids), [-1, -2])
         } catch {
             XCTFail("Unexpected error: \(error)")
         }

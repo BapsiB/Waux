@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import UniformTypeIdentifiers
 import CoreTransferable
 
@@ -157,9 +158,9 @@ struct PlaylistSidebar: View {
                     }
                 }
                 .listStyle(PlainListStyle())
-                .onDrop(of: [UTType.plainText], isTargeted: nil) { providers in
+                .onDrop(of: [UTType.plainText], delegate: OrganizationalDropDelegate(isTargeted: .constant(false)) { providers in
                     handleRootLevelDrop(providers: providers)
-                }
+                })
             }
         }
         .frame(width: 200)
@@ -577,6 +578,109 @@ struct PlaylistSidebar: View {
 
 }
 
+/// Drop handling for targets that only take playlist / folder moves (sidebar folder rows and the
+/// empty sidebar area). Track drags are refused up front, so they get the standard "not
+/// accepted" feedback (no highlight, the drag image returns) instead of a drop that does nothing.
+private struct OrganizationalDropDelegate: DropDelegate {
+    @Binding var isTargeted: Bool
+    let perform: ([NSItemProvider]) -> Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        DragStateManager.shared.isOrganizationalDrag && info.hasItemsConforming(to: [UTType.plainText])
+    }
+
+    func dropEntered(info: DropInfo) {
+        isTargeted = true
+    }
+
+    func dropExited(info: DropInfo) {
+        isTargeted = false
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        return perform(info.itemProviders(for: [UTType.plainText]))
+    }
+}
+
+/// AppKit drop target for track drags, placed behind a sidebar row.
+///
+/// SwiftUI's `.onDrop` / `.dropDestination` accept a drop with `animatesToDestination` set but
+/// never give the dragged items a destination frame, so after a drop the dragged rows' image slid
+/// off to the side. This view accepts the same plain-text payload (one pasteboard item per dragged
+/// row) and lets the image simply disappear. It ignores clicks (`hitTest` returns nil), so the
+/// row's selection, context menu and its own drag stay with SwiftUI.
+private struct TrackDropTarget: NSViewRepresentable {
+    @Binding var isTargeted: Bool
+    let accepts: () -> Bool
+    let onDrop: ([NSItemProvider]) -> Bool
+
+    func makeNSView(context: Context) -> TrackDropTargetView {
+        TrackDropTargetView()
+    }
+
+    func updateNSView(_ view: TrackDropTargetView, context: Context) {
+        let isTargeted = $isTargeted
+        view.onTargeted = { targeted in
+            if isTargeted.wrappedValue != targeted {
+                isTargeted.wrappedValue = targeted
+            }
+        }
+        view.accepts = accepts
+        view.onDrop = onDrop
+    }
+}
+
+private final class TrackDropTargetView: NSView {
+    var onTargeted: (Bool) -> Void = { _ in }
+    var accepts: () -> Bool = { true }
+    var onDrop: ([NSItemProvider]) -> Bool = { _ in false }
+    private var isAccepting = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.string])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        isAccepting = accepts()
+        onTargeted(isAccepting)
+        return isAccepting ? .copy : []
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        isAccepting ? .copy : []
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        onTargeted(false)
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        onTargeted(false)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        onTargeted(false)
+        guard isAccepting else { return false }
+        let providers = (sender.draggingPasteboard.pasteboardItems ?? [])
+            .compactMap { $0.string(forType: .string) }
+            .map { NSItemProvider(object: $0 as NSString) }
+        guard !providers.isEmpty else { return false }
+        // No destination frames: the drag image disappears instead of animating somewhere.
+        sender.animatesToDestination = false
+        return onDrop(providers)
+    }
+}
+
 /// Text read from several drop providers, kept in provider order.
 private final class DroppedTexts: @unchecked Sendable {
     private let lock = NSLock()
@@ -944,9 +1048,9 @@ struct HierarchicalItemView: View {
                     }
                     return NSItemProvider(object: "folder:\(folder.id)" as NSString)
                 }
-                .onDrop(of: [UTType.plainText], isTargeted: $draggedOver) { providers in
+                .onDrop(of: [UTType.plainText], delegate: OrganizationalDropDelegate(isTargeted: $draggedOver) { providers in
                     handleFolderDrop(providers: providers, targetFolder: folder)
-                }
+                })
                 .onHover { hovering in
                     if hovering {
                         print("📦 [FolderItemView] hover enter for folder=\(folder.name) | orgDrag=\(DragStateManager.shared.isOrganizationalDrag)")
@@ -1268,19 +1372,20 @@ struct PlaylistItemView: View {
             onSelect()
         }
         .scaleEffect(scale)
-        .onDrop(of: [UTType.plainText], isTargeted: $localDraggedOver) { providers in
-            localDraggedOver = false
-            // Playlists accept track drops only; organizational moves use folder (or root) drop targets.
-            if dragState.isOrganizationalDrag {
-                DragStateManager.shared.reset()
-                return false
-            }
-            let result = onDrop(providers)
-            if result {
-                triggerBounceAnimation()
-            }
-            return result
-        }
+        .background(
+            TrackDropTarget(
+                isTargeted: $localDraggedOver,
+                // Playlists accept track drops only; organizational moves use folder (or root) drop targets.
+                accepts: { !DragStateManager.shared.isOrganizationalDrag },
+                onDrop: { providers in
+                    let result = onDrop(providers)
+                    if result {
+                        triggerBounceAnimation()
+                    }
+                    return result
+                }
+            )
+        )
         .contextMenu {
             Button("Rename") {
                 onRename()

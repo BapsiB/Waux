@@ -53,6 +53,10 @@ struct InteractiveTagsView_New: View {
         .onHover { hovering in
             if isHovered != hovering { isHovered = hovering }
         }
+        .onChange(of: trackId) { _, _ in
+            // The track list's rows are positional: this view now shows another track.
+            isEditing = false
+        }
     }
 }
 

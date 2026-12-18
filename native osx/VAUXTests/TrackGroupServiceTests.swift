@@ -964,20 +964,6 @@ class TrackGroupServiceTests: XCTestCase {
             XCTAssertTrue(finalGroup.trackIds.contains(finalGroup.mainTrackId))
         }
         // If group was dissolved due to concurrent operations, that's also acceptable
-    }.groups.first { $0.id == group1.id }
-        XCTAssertNotNil(updatedGroup1)
-        XCTAssertEqual(updatedGroup1?.trackCount, 2)
-        XCTAssertNotEqual(updatedGroup1?.mainTrackId, 1)
-        
-        // Remove another track from group1 - should dissolve group
-        let remainingTrackId = updatedGroup1?.trackIds.first { $0 != updatedGroup1?.mainTrackId }
-        XCTAssertNotNil(remainingTrackId)
-        try await service.removeTrackFromGroup(groupId: group1.id, trackId: remainingTrackId!)
-        XCTAssertEqual(service.groups.count, 1)
-        
-        // Ungroup remaining group
-        try await service.ungroupTracks(groupId: group2.id)
-        XCTAssertEqual(service.groups.count, 0)
     }
     
     // MARK: - Private Helper Methods for Tests

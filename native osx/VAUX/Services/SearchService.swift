@@ -14,58 +14,25 @@ class SearchService: ObservableObject {
     @Published var searchInComment: Bool = true
     @Published var searchInAlbumArtist: Bool = true
     
+    /// The search text and options as a value, for work off the main actor.
+    var query: TrackSearchQuery {
+        TrackSearchQuery(
+            text: searchText,
+            inTitle: searchInTitle,
+            inArtist: searchInArtist,
+            inAlbum: searchInAlbum,
+            inTags: searchInTags,
+            inComposer: searchInComposer,
+            inGenre: searchInGenre,
+            inComment: searchInComment,
+            inAlbumArtist: searchInAlbumArtist
+        )
+    }
+
     // Function to check if a track matches the search criteria
     func trackMatchesSearch(_ track: Track) -> Bool {
         guard !searchText.isEmpty else { return true }
-        
-        let searchTerm = searchText.lowercased()
-        
-        // Check each enabled search field
-        if searchInTitle && track.title.localizedCaseInsensitiveContains(searchTerm) {
-            return true
-        }
-        
-        if searchInArtist && track.artist.localizedCaseInsensitiveContains(searchTerm) {
-            return true
-        }
-        
-        if searchInAlbum && track.album.localizedCaseInsensitiveContains(searchTerm) {
-            return true
-        }
-        
-        if searchInTags && !track.generalTags.isEmpty {
-            for tag in track.generalTags {
-                if tag.localizedCaseInsensitiveContains(searchTerm) {
-                    return true
-                }
-            }
-        }
-        
-        if searchInComposer, let composer = track.composer, !composer.isEmpty {
-            if composer.localizedCaseInsensitiveContains(searchTerm) {
-                return true
-            }
-        }
-        
-        if searchInGenre, let genre = track.genre, !genre.isEmpty {
-            if genre.localizedCaseInsensitiveContains(searchTerm) {
-                return true
-            }
-        }
-        
-        if searchInComment && !track.comment.isEmpty {
-            if track.comment.localizedCaseInsensitiveContains(searchTerm) {
-                return true
-            }
-        }
-        
-        if searchInAlbumArtist, let albumArtist = track.albumArtist, !albumArtist.isEmpty {
-            if albumArtist.localizedCaseInsensitiveContains(searchTerm) {
-                return true
-            }
-        }
-        
-        return false
+        return query.matches(track)
     }
     
     // Function to filter tracks based on search criteria
@@ -74,7 +41,8 @@ class SearchService: ObservableObject {
             return tracks
         }
         
-        return tracks.filter { trackMatchesSearch($0) }
+        let query = query
+        return tracks.filter { query.matches($0) }
     }
     
     // Function to filter display items based on search criteria

@@ -114,21 +114,13 @@ enum FolderHierarchyTableRowSorting {
     }
 }
 
-// MARK: - Hierarchical sibling sort (preserves tree shape)
-
-private enum SiblingMergeItem {
-    case folder(FolderNode)
-    case track(Track)
-}
+// MARK: - Sibling sort (applied per expanded folder by `FolderHierarchyManager`)
 
 enum FolderHierarchySorter {
-    /// Sorts direct children + tracks at each node, then recurses. Top-level roots are sorted among themselves.
-    static func sortedTree(
-        _ roots: [FolderNode],
-        sortOrder: [KeyPathComparator<FolderHierarchyTableRow>]
-    ) -> [FolderNode] {
-        let inner = roots.map { sortNode($0, sortOrder: sortOrder) }
-        return inner.sorted { a, b in
+    /// Sibling folders in table order. Folders and tracks are sorted apart (folders are listed
+    /// first), with the same comparison and tie-break as one merged sort.
+    static func sortedFolders(_ folders: [FolderNode], sortOrder: [KeyPathComparator<FolderHierarchyTableRow>]) -> [FolderNode] {
+        folders.sorted { a, b in
             FolderHierarchyTableRowSorting.compare(
                 FolderHierarchyTableRow(kind: .folder(a), depth: 0),
                 FolderHierarchyTableRow(kind: .folder(b), depth: 0),
@@ -137,68 +129,14 @@ enum FolderHierarchySorter {
         }
     }
 
-    private static func sortNode(
-        _ node: FolderNode,
-        sortOrder: [KeyPathComparator<FolderHierarchyTableRow>]
-    ) -> FolderNode {
-        let sortedChildren = node.children.map { sortNode($0, sortOrder: sortOrder) }
-        var merged: [SiblingMergeItem] = sortedChildren.map { .folder($0) } + node.tracks.map { .track($0) }
-        merged.sort { x, y in
-            let rowX = tableRow(from: x)
-            let rowY = tableRow(from: y)
-            return FolderHierarchyTableRowSorting.compare(rowX, rowY, sortOrder: sortOrder)
+    /// A folder's own tracks in table order.
+    static func sortedTracks(_ tracks: [Track], sortOrder: [KeyPathComparator<FolderHierarchyTableRow>]) -> [Track] {
+        tracks.sorted { a, b in
+            FolderHierarchyTableRowSorting.compare(
+                FolderHierarchyTableRow(kind: .track(a), depth: 0),
+                FolderHierarchyTableRow(kind: .track(b), depth: 0),
+                sortOrder: sortOrder
+            )
         }
-        var newChildren: [FolderNode] = []
-        var newTracks: [Track] = []
-        for item in merged {
-            switch item {
-            case .folder(let n): newChildren.append(n)
-            case .track(let t): newTracks.append(t)
-            }
-        }
-        return FolderNode(
-            name: node.name,
-            path: node.path,
-            isExpanded: node.isExpanded,
-            children: newChildren,
-            tracks: newTracks,
-            level: node.level
-        )
-    }
-
-    private static func tableRow(from item: SiblingMergeItem) -> FolderHierarchyTableRow {
-        switch item {
-        case .folder(let n): return FolderHierarchyTableRow(kind: .folder(n), depth: 0)
-        case .track(let t): return FolderHierarchyTableRow(kind: .track(t), depth: 0)
-        }
-    }
-}
-
-// MARK: - Flatten visible rows (DFS, respects expansion + search)
-
-enum FolderHierarchyFlatten {
-    static func visibleRows(
-        sortedRoots: [FolderNode],
-        folderManager: FolderHierarchyManager,
-        searchService: SearchService
-    ) -> [FolderHierarchyTableRow] {
-        var out: [FolderHierarchyTableRow] = []
-        func visit(_ folders: [FolderNode], depth: Int) {
-            for folder in folders {
-                out.append(FolderHierarchyTableRow(kind: .folder(folder), depth: depth))
-                guard folderManager.isExpanded(folder.path) else { continue }
-                visit(folder.children, depth: depth + 1)
-                for track in folder.tracks where searchService.trackMatchesSearch(track) {
-                    out.append(FolderHierarchyTableRow(kind: .track(track), depth: depth + 1))
-                }
-            }
-        }
-        visit(sortedRoots, depth: 0)
-        return out
-    }
-
-    /// Ordered row ids for shift–click range selection.
-    static func orderedRowIds(from rows: [FolderHierarchyTableRow]) -> [String] {
-        rows.map(\.id)
     }
 }

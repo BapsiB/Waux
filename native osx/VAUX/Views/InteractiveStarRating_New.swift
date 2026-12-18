@@ -20,6 +20,9 @@ struct InteractiveStarRating_New: View {
     private static let starSpacing: CGFloat = 2
     private static let hoverScale: CGFloat = 1.1
     private static let starsWidth = CGFloat(starCount) * starSize + CGFloat(starCount - 1) * starSpacing
+    private static let horizontalPadding: CGFloat = 4
+    /// Width the view needs to show all five stars, padding included.
+    static let fittingWidth = starsWidth + 2 * horizontalPadding
 
     var body: some View {
         let rating = self.rating
@@ -67,7 +70,7 @@ struct InteractiveStarRating_New: View {
                 metadataManager.updateRating(for: trackId, rating: Self.star(at: value.location.x))
             }
         )
-        .padding(.horizontal, 4)
+        .padding(.horizontal, Self.horizontalPadding)
         .padding(.vertical, 2)
         .accessibilityElement()
         .accessibilityLabel("Rating")

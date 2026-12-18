@@ -1,103 +1,172 @@
 import SwiftUI
 
+/// Edits the metadata of one or several tracks.
+///
+/// Every field is loaded as text. A field whose value differs between the selected tracks
+/// is "mixed": it starts empty and shows "Multiple values". Only the fields the user edits
+/// are saved, so values that were never touched (mixed or not) are left as they are on
+/// each track. Emptying an optional field clears it.
 struct MetadataEditorView: View {
     @ObservedObject var metadataManager: TrackMetadataManager
     @ObservedObject var collectionService: CollectionService
     private let trackIds: [Int]
-    
+
     @Environment(\.dismiss) private var dismiss
-    
-    @State private var metadataValues: [String: String] = [:]
-    @State private var metadataNumbers: [String: Int?] = [:]
+
+    /// Current text of each field.
+    @State private var values: [String: String] = [:]
+    /// Text each field had when the editor opened.
+    @State private var originalValues: [String: String] = [:]
+    /// Fields whose value differs between the selected tracks.
+    @State private var mixedKeys: Set<String> = []
+    /// Fields the user has typed into.
+    @State private var touchedKeys: Set<String> = []
     @State private var errorMessage: String? = nil
-    @State private var isRenamingFiles = false
-    
-    // Computed properties for current metadata state
+    @State private var isSaving = false
+
     private var tracks: [Track] {
         metadataManager.getTracks(ids: trackIds)
     }
-    
+
     private var isMultipleTracks: Bool {
-        tracks.count > 1
+        trackIds.count > 1
     }
-    
+
     init(metadataManager: TrackMetadataManager, collectionService: CollectionService, trackIds: [Int]) {
         self.metadataManager = metadataManager
         self.collectionService = collectionService
         self.trackIds = trackIds
     }
-    
+
+    // MARK: - Fields
+
+    private enum Kind {
+        case requiredText
+        case text
+        case optionalText
+        case number(ClosedRange<Int>)
+        case tags
+    }
+
+    private struct FieldSpec {
+        let key: String
+        let label: String
+        let kind: Kind
+        let read: (Track) -> String
+    }
+
+    private static let fields: [FieldSpec] = [
+        FieldSpec(key: "title", label: "Title", kind: .requiredText) { $0.title },
+        FieldSpec(key: "artist", label: "Artist", kind: .requiredText) { $0.artist },
+        FieldSpec(key: "album", label: "Album", kind: .requiredText) { $0.album },
+        FieldSpec(key: "albumArtist", label: "Album Artist", kind: .optionalText) { $0.albumArtist ?? "" },
+        FieldSpec(key: "composer", label: "Composer", kind: .optionalText) { $0.composer ?? "" },
+        FieldSpec(key: "genre", label: "Genre", kind: .optionalText) { $0.genre ?? "" },
+        FieldSpec(key: "year", label: "Year", kind: .number(1...9999)) { $0.year.map(String.init) ?? "" },
+        FieldSpec(key: "trackNumber", label: "Track Number", kind: .number(1...999)) { $0.trackNumber.map(String.init) ?? "" },
+        FieldSpec(key: "discNumber", label: "Disc Number", kind: .number(1...99)) { $0.discNumber.map(String.init) ?? "" },
+        FieldSpec(key: "bpm", label: "BPM", kind: .number(1...999)) { $0.bpm.map(String.init) ?? "" },
+        FieldSpec(key: "comment", label: "Comment", kind: .text) { $0.comment },
+        FieldSpec(key: "generalTags", label: "Tags", kind: .tags) { normalizedTags($0.generalTags).joined(separator: ", ") },
+    ]
+
+    private static func spec(_ key: String) -> FieldSpec {
+        fields.first { $0.key == key }!
+    }
+
+    /// Trimmed, without empty or duplicate tags, sorted as the tag editor stores them.
+    private static func normalizedTags(_ tags: [String]) -> [String] {
+        let cleaned = tags.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return Array(Set(cleaned)).sorted { $0.lowercased() < $1.lowercased() }
+    }
+
+    /// The user changed this field: it will be written to every selected track.
+    private func isEdited(_ key: String) -> Bool {
+        guard touchedKeys.contains(key) else { return false }
+        return mixedKeys.contains(key) || values[key] != originalValues[key]
+    }
+
+    private var editedKeys: [String] {
+        Self.fields.map(\.key).filter(isEdited)
+    }
+
+    // MARK: - Body
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(isMultipleTracks ? "Edit Multiple Tracks Metadata" : "Edit Track Metadata")
+            Text(isMultipleTracks ? "Edit \(trackIds.count) Tracks" : "Edit Track Metadata")
                 .font(.title3)
                 .fontWeight(.semibold)
-            
+
+            if isMultipleTracks {
+                Text("Only the fields you change are saved, to all \(trackIds.count) tracks. Leave a field as it is to keep each track's own value.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    // Basic metadata
                     GroupBox("Basic Information") {
                         VStack(alignment: .leading, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                metadataField("Title", key: "title", isRequired: true)
-                                if !isMultipleTracks && !(tracks.first?.isUrl ?? false) {
-                                    Text("Note: Changing the title will rename the file on disk")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                        .italic()
-                                }
+                            field("title", disabled: isMultipleTracks)
+                            if isMultipleTracks {
+                                note("The title can only be changed one track at a time (it renames the file).")
+                            } else if !(tracks.first?.isUrl ?? false) {
+                                note("Changing the title will rename the file on disk.")
                             }
-                            metadataField("Artist", key: "artist", isRequired: true)
-                            metadataField("Album", key: "album", isRequired: true)
-                            metadataField("Album Artist", key: "albumArtist")
-                            metadataField("Composer", key: "composer")
-                            metadataField("Genre", key: "genre")
+                            field("artist")
+                            field("album")
+                            field("albumArtist")
+                            field("composer")
+                            field("genre")
                         }
                     }
-                    
-                    // Track details
+
                     GroupBox("Track Details") {
                         VStack(alignment: .leading, spacing: 12) {
-                            metadataNumberField("Year", key: "year", range: 1900...2100)
-                            metadataNumberField("Track Number", key: "trackNumber", range: 1...999)
-                            metadataNumberField("Disc Number", key: "discNumber", range: 1...99)
-                            metadataNumberField("BPM", key: "bpm", range: 1...999)
+                            field("year")
+                            field("trackNumber")
+                            field("discNumber")
+                            field("bpm")
                         }
                     }
-                    
-                    // User data
+
                     GroupBox("User Data") {
                         VStack(alignment: .leading, spacing: 12) {
-                            metadataField("Comment", key: "comment")
-                            metadataField("Tags", key: "generalTags")
+                            field("comment")
+                            field("generalTags")
+                            if isMultipleTracks {
+                                note("Changing tags here replaces the tags of every selected track. Use Edit Tags… to add or remove a single tag.")
+                            }
                         }
                     }
-                    
-                    // Read-only information
-                    GroupBox("File Information") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            readOnlyField("Duration", value: formatDuration(tracks.first?.duration ?? 0))
-                            readOnlyField("Path", value: tracks.first?.path ?? "")
-                            readOnlyField("Date Added", value: formatDate(tracks.first?.dateAdded ?? Date()))
-                            readOnlyField("Type", value: tracks.first?.sourceType.rawValue.capitalized ?? "")
+
+                    if !isMultipleTracks {
+                        GroupBox("File Information") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                readOnlyField("Duration", value: formatDuration(tracks.first?.duration ?? 0))
+                                readOnlyField("Path", value: tracks.first?.path ?? "")
+                                readOnlyField("Date Added", value: formatDate(tracks.first?.dateAdded ?? Date()))
+                                readOnlyField("Type", value: tracks.first?.sourceType.rawValue.capitalized ?? "")
+                            }
                         }
                     }
                 }
                 .padding(.horizontal)
             }
-            
+
             if let errorMessage = errorMessage {
                 Text(errorMessage)
                     .foregroundColor(.red)
                     .font(.caption)
             }
-            
+
             HStack {
-                if metadataManager.isUpdating || isRenamingFiles {
+                if isSaving {
                     HStack {
                         ProgressView()
                             .scaleEffect(0.8)
-                        Text(isRenamingFiles ? "Renaming files and updating metadata..." : "Saving...")
+                        Text("Saving...")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -105,96 +174,66 @@ struct MetadataEditorView: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
+                    .disabled(isSaving)
                 Button("Save") { saveMetadata() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(metadataManager.isUpdating || isRenamingFiles)
+                    .disabled(isSaving)
             }
         }
         .padding(16)
         .frame(width: 600, height: 700)
         .onAppear { loadCurrentMetadata() }
     }
-    
+
     @ViewBuilder
-    private func metadataField(_ label: String, key: String, isRequired: Bool = false) -> some View {
+    private func field(_ key: String, disabled: Bool = false) -> some View {
+        let spec = Self.spec(key)
+        let edited = isEdited(key)
+        let mixed = mixedKeys.contains(key)
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(label)
+            HStack(spacing: 6) {
+                Text(spec.label)
                     .font(.headline)
-                if isRequired {
+                if case .requiredText = spec.kind {
                     Text("*")
                         .foregroundColor(.red)
                 }
+                if edited {
+                    Text(isMultipleTracks ? "changed · applies to all" : "changed")
+                        .font(.caption)
+                        .foregroundColor(.accentColor)
+                    Button {
+                        values[key] = originalValues[key] ?? ""
+                        touchedKeys.remove(key)
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Revert to the original value")
+                }
                 Spacer()
             }
-            
-            TextField(label, text: Binding(
-                get: { 
-                    let value = metadataValues[key] ?? ""
-                    return value == "multiple" ? "" : value
-                },
+
+            TextField(mixed && !edited ? "Multiple values" : "", text: Binding(
+                get: { values[key] ?? "" },
                 set: { newValue in
-                    metadataValues[key] = newValue.isEmpty ? "multiple" : newValue
+                    guard newValue != values[key] else { return }
+                    values[key] = newValue
+                    touchedKeys.insert(key)
                 }
             ))
             .textFieldStyle(RoundedBorderTextFieldStyle())
-            .overlay(
-                Group {
-                    if metadataValues[key] == "multiple" {
-                        HStack {
-                            Spacer()
-                            Text("multiple")
-                                .italic()
-                                .foregroundColor(.secondary)
-                                .font(.caption)
-                                .padding(.trailing, 8)
-                        }
-                    }
-                }
-            )
+            .disabled(disabled || isSaving)
         }
     }
-    
-    @ViewBuilder
-    private func metadataNumberField(_ label: String, key: String, range: ClosedRange<Int>) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
-                .font(.headline)
-            
-            TextField(label, text: Binding(
-                get: { 
-                    if let value = metadataNumbers[key] {
-                        return String(value ?? 0)
-                    } else {
-                        return ""
-                    }
-                },
-                set: { newValue in
-                    if let intValue = Int(newValue) {
-                        metadataNumbers[key] = intValue
-                    } else if newValue.isEmpty {
-                        metadataNumbers[key] = nil
-                    }
-                }
-            ))
-            .textFieldStyle(RoundedBorderTextFieldStyle())
-            .overlay(
-                Group {
-                    if metadataNumbers[key] == nil && isMultipleTracks {
-                        HStack {
-                            Spacer()
-                            Text("multiple")
-                                .italic()
-                                .foregroundColor(.secondary)
-                                .font(.caption)
-                                .padding(.trailing, 8)
-                        }
-                    }
-                }
-            )
-        }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundColor(.secondary)
+            .italic()
     }
-    
+
     @ViewBuilder
     private func readOnlyField(_ label: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -206,146 +245,98 @@ struct MetadataEditorView: View {
                 .foregroundColor(.secondary)
         }
     }
-    
+
+    // MARK: - Load and save
+
     private func loadCurrentMetadata() {
-        guard !tracks.isEmpty else { return }
-        
-        // For single track, load all values
-        if tracks.count == 1, let track = tracks.first {
-            metadataValues["title"] = track.title
-            metadataValues["artist"] = track.artist
-            metadataValues["album"] = track.album
-            metadataValues["albumArtist"] = track.albumArtist ?? ""
-            metadataValues["composer"] = track.composer ?? ""
-            metadataValues["genre"] = track.genre ?? ""
-            metadataValues["comment"] = track.comment
-            metadataValues["generalTags"] = track.generalTags.joined(separator: ", ")
-            
-            metadataNumbers["year"] = track.year
-            metadataNumbers["trackNumber"] = track.trackNumber
-            metadataNumbers["discNumber"] = track.discNumber
-            metadataNumbers["bpm"] = track.bpm
-        } else {
-            // For multiple tracks, check for common values or show "multiple"
-            let titles = Set(tracks.map { $0.title })
-            metadataValues["title"] = titles.count == 1 ? (titles.first ?? "") : "multiple"
-            
-            let artists = Set(tracks.map { $0.artist })
-            metadataValues["artist"] = artists.count == 1 ? (artists.first ?? "") : "multiple"
-            
-            let albums = Set(tracks.map { $0.album })
-            metadataValues["album"] = albums.count == 1 ? (albums.first ?? "") : "multiple"
-            
-            let albumArtists = Set(tracks.compactMap { $0.albumArtist })
-            metadataValues["albumArtist"] = albumArtists.count == 1 ? (albumArtists.first ?? "") : "multiple"
-            
-            let composers = Set(tracks.compactMap { $0.composer })
-            metadataValues["composer"] = composers.count == 1 ? (composers.first ?? "") : "multiple"
-            
-            let genres = Set(tracks.compactMap { $0.genre })
-            metadataValues["genre"] = genres.count == 1 ? (genres.first ?? "") : "multiple"
-            
-            let comments = Set(tracks.map { $0.comment })
-            metadataValues["comment"] = comments.count == 1 ? (comments.first ?? "") : "multiple"
-            
-            let allTags = Set(tracks.flatMap { $0.generalTags })
-            metadataValues["generalTags"] = allTags.isEmpty ? "" : allTags.joined(separator: ", ")
-            
-            let years = Set(tracks.compactMap { $0.year })
-            metadataNumbers["year"] = years.count == 1 ? years.first : nil
-            
-            let trackNumbers = Set(tracks.compactMap { $0.trackNumber })
-            metadataNumbers["trackNumber"] = trackNumbers.count == 1 ? trackNumbers.first : nil
-            
-            let discNumbers = Set(tracks.compactMap { $0.discNumber })
-            metadataNumbers["discNumber"] = discNumbers.count == 1 ? discNumbers.first : nil
-            
-            let bpms = Set(tracks.compactMap { $0.bpm })
-            metadataNumbers["bpm"] = bpms.count == 1 ? bpms.first : nil
+        let current = tracks
+        guard !current.isEmpty else { return }
+        var loaded: [String: String] = [:]
+        var mixed: Set<String> = []
+        for spec in Self.fields {
+            let distinct = Set(current.map(spec.read))
+            if distinct.count == 1, let value = distinct.first {
+                loaded[spec.key] = value
+            } else {
+                loaded[spec.key] = ""
+                mixed.insert(spec.key)
+            }
         }
+        values = loaded
+        originalValues = loaded
+        mixedKeys = mixed
+        touchedKeys = []
     }
-    
+
+    /// The updates for the edited fields, or an error message for an invalid value.
+    private func buildUpdates() -> Result<[String: Any], ValidationError> {
+        var updates: [String: Any] = [:]
+        for key in editedKeys {
+            let spec = Self.spec(key)
+            let raw = values[key] ?? ""
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            switch spec.kind {
+            case .requiredText:
+                guard !text.isEmpty else { return .failure(ValidationError("\(spec.label) can't be empty.")) }
+                updates[key] = text
+            case .text:
+                updates[key] = raw
+            case .optionalText:
+                updates[key] = text.isEmpty ? NSNull() : text
+            case .number(let range):
+                if text.isEmpty {
+                    updates[key] = NSNull()
+                } else if let number = Int(text), range.contains(number) {
+                    updates[key] = number
+                } else {
+                    return .failure(ValidationError("\(spec.label) must be a whole number from \(range.lowerBound) to \(range.upperBound)."))
+                }
+            case .tags:
+                updates[key] = Self.normalizedTags(raw.components(separatedBy: ","))
+            }
+        }
+        return .success(updates)
+    }
+
+    private struct ValidationError: Error {
+        let message: String
+        init(_ message: String) { self.message = message }
+    }
+
     private func saveMetadata() {
-        Task {
+        guard !isSaving else { return }
+        let updates: [String: Any]
+        switch buildUpdates() {
+        case .success(let built): updates = built
+        case .failure(let error):
+            errorMessage = error.message
+            return
+        }
+        guard !updates.isEmpty else {
+            dismiss()
+            return
+        }
+        errorMessage = nil
+        isSaving = true
+        Task { @MainActor in
             do {
-                // Check if any tracks will have their files renamed
-                let tracksWithTitleChanges = trackIds.filter { trackId in
-                    if let track = tracks.first(where: { $0.id == trackId }),
-                       let newTitle = metadataValues["title"],
-                       newTitle != "multiple" && newTitle != track.title,
-                       !track.isUrl {
-                        return true
-                    }
-                    return false
-                }
-                
-                if !tracksWithTitleChanges.isEmpty {
-                    await MainActor.run {
-                        isRenamingFiles = true
-                        print("🔄 [MetadataEditorView] Will rename \(tracksWithTitleChanges.count) file(s)")
-                    }
-                }
-                
-                for trackId in trackIds {
-                    var updates: [String: Any] = [:]
-                    
-                    // Update string fields
-                    for (key, value) in metadataValues {
-                        if value != "multiple" {
-                            switch key {
-                            case "title": updates["title"] = value
-                            case "artist": updates["artist"] = value
-                            case "album": updates["album"] = value
-                            case "albumArtist": updates["albumArtist"] = value.isEmpty ? nil : value
-                            case "composer": updates["composer"] = value.isEmpty ? nil : value
-                            case "genre": updates["genre"] = value.isEmpty ? nil : value
-                            case "comment": updates["comment"] = value
-                            case "generalTags": 
-                                let tags = value.isEmpty ? [] : value.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-                                updates["generalTags"] = tags
-                            default: break
-                            }
-                        }
-                    }
-                    
-                    // Update number fields
-                    for (key, value) in metadataNumbers {
-                        if let value = value {
-                            switch key {
-                            case "year": updates["year"] = value
-                            case "trackNumber": updates["trackNumber"] = value
-                            case "discNumber": updates["discNumber"] = value
-                            case "bpm": updates["bpm"] = value
-                            default: break
-                            }
-                        }
-                    }
-                    
-                    if !updates.isEmpty {
-                        try await metadataManager.updateTrackMetadata(trackId: trackId, updates: updates)
-                    }
-                }
-                
-                await MainActor.run {
-                    isRenamingFiles = false
-                    dismiss()
-                }
+                try await metadataManager.updateTracksMetadata(trackIds: trackIds, updates: updates)
+                isSaving = false
+                dismiss()
             } catch {
-                await MainActor.run {
-                    isRenamingFiles = false
-                    errorMessage = "Failed to save metadata: \(error.localizedDescription)"
-                }
+                isSaving = false
+                errorMessage = "Failed to save metadata: \(error.localizedDescription)"
             }
         }
     }
-    
+
     private func formatDuration(_ duration: Int) -> String {
         let totalSeconds = duration / 1000
         let minutes = totalSeconds / 60
         let seconds = totalSeconds % 60
         return String(format: "%d:%02d", minutes, seconds)
     }
-    
+
     private func formatDate(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.dateStyle = .medium

@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 
 /// Drag payloads for table rows.
 ///
@@ -39,6 +40,21 @@ enum TrackDragItemProvider {
         }
         markTrackDrag()
         return provider
+    }
+
+    /// One track row for an AppKit table drag (`NSTableView` asks each dragged row for its
+    /// item): plain text (the path) for in-app targets such as playlists, and the file URL for
+    /// Finder and DAWs when the local file exists. Called only when a drag starts.
+    static func makePasteboardItem(for track: Track) -> NSPasteboardItem {
+        let item = NSPasteboardItem()
+        if !track.path.isEmpty {
+            item.setString(track.path, forType: .string)
+            if !track.isUrl, FileManager.default.fileExists(atPath: track.path) {
+                item.setString(URL(fileURLWithPath: track.path).absoluteString, forType: .fileURL)
+            }
+        }
+        markTrackDrag()
+        return item
     }
 
     /// Playlist drop targets refuse "organizational" drags (playlists, folders); a stale state

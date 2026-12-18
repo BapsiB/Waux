@@ -290,12 +290,107 @@ class FolderHierarchyBuilder {
 
 // MARK: - Folder Hierarchy Manager
 class FolderHierarchyManager: ObservableObject {
-    @Published var rootFolders: [FolderNode] = []
+    @Published var rootFolders: [FolderNode] = [] {
+        didSet {
+            treeVersion &+= 1
+            sortedContents.removeAll()
+        }
+    }
     @Published var expandedFolders: Set<String> = []
     @Published var selectedFolders: Set<String> = []
-    
+
+    /// The folder table's selection and scroll position, kept while it is not shown (the
+    /// manager outlives `FolderHierarchyView`).
+    var savedSelection: Set<String> = []
+    var savedTopRowId: String?
+    var savedTopRowOffset: CGFloat = 0
+
+    private var treeVersion = 0
+    /// Sorted subfolders and tracks per folder path (key "" for the roots), filled only for
+    /// folders that are shown expanded. Cleared when the tree or the sort changes.
+    private var sortedContents: [String: (folders: [FolderNode], tracks: [Track])] = [:]
+    private var sortedContentsOrder: [KeyPathComparator<FolderHierarchyTableRow>] = []
+    private struct RowsMemo {
+        var treeVersion: Int
+        var expanded: Set<String>
+        var sortOrder: [KeyPathComparator<FolderHierarchyTableRow>]
+        var query: TrackSearchQuery
+        var rows: [FolderHierarchyTableRow]
+    }
+    private var rowsMemo: RowsMemo?
+
+    /// Library the tree was built (or is being built) from; an unchanged array is not rebuilt.
+    private var buildSource: [Track]?
+    private var buildRootPath: String?
+    private var buildGeneration = 0
+
     func buildHierarchy(from tracks: [Track], rootPath: String? = nil) {
+        buildGeneration &+= 1
+        buildSource = tracks
+        buildRootPath = rootPath
         rootFolders = FolderHierarchyBuilder.buildHierarchy(from: tracks, rootPath: rootPath)
+    }
+
+    /// Builds the tree off the main thread, unless it is already built from this library.
+    /// The previous tree stays until the new one is ready; only the latest build is applied.
+    func rebuildHierarchyIfNeeded(from tracks: [Track], rootPath: String?) {
+        // `==` on the same array storage returns at once: no element comparison when unchanged.
+        if let buildSource, buildSource == tracks, buildRootPath == rootPath { return }
+        buildGeneration &+= 1
+        let generation = buildGeneration
+        buildSource = tracks
+        buildRootPath = rootPath
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let roots = FolderHierarchyBuilder.buildHierarchy(from: tracks, rootPath: rootPath)
+            DispatchQueue.main.async {
+                guard let self, self.buildGeneration == generation else { return }
+                self.rootFolders = roots
+            }
+        }
+    }
+
+    /// Visible rows: expanded folders' contents (tracks filtered by `query`), depth first.
+    /// Collapsed folders are neither sorted nor visited. Memoized, so calling it more than
+    /// once per update costs nothing.
+    func visibleRows(sortOrder: [KeyPathComparator<FolderHierarchyTableRow>], query: TrackSearchQuery) -> [FolderHierarchyTableRow] {
+        if let memo = rowsMemo, memo.treeVersion == treeVersion, memo.sortOrder == sortOrder,
+           memo.query == query, memo.expanded == expandedFolders {
+            return memo.rows
+        }
+        if sortOrder != sortedContentsOrder {
+            sortedContents.removeAll()
+            sortedContentsOrder = sortOrder
+        }
+        var out: [FolderHierarchyTableRow] = []
+        func visit(_ folders: [FolderNode], depth: Int) {
+            for folder in folders {
+                out.append(FolderHierarchyTableRow(kind: .folder(folder), depth: depth))
+                guard expandedFolders.contains(folder.path) else { continue }
+                let contents = sortedContents(of: folder, sortOrder: sortOrder)
+                visit(contents.folders, depth: depth + 1)
+                for track in contents.tracks where query.matches(track) {
+                    out.append(FolderHierarchyTableRow(kind: .track(track), depth: depth + 1))
+                }
+            }
+        }
+        visit(sortedRoots(sortOrder: sortOrder), depth: 0)
+        rowsMemo = RowsMemo(treeVersion: treeVersion, expanded: expandedFolders, sortOrder: sortOrder, query: query, rows: out)
+        return out
+    }
+
+    private func sortedRoots(sortOrder: [KeyPathComparator<FolderHierarchyTableRow>]) -> [FolderNode] {
+        if let cached = sortedContents[""] { return cached.folders }
+        let roots = FolderHierarchySorter.sortedFolders(rootFolders, sortOrder: sortOrder)
+        sortedContents[""] = (roots, [])
+        return roots
+    }
+
+    private func sortedContents(of folder: FolderNode, sortOrder: [KeyPathComparator<FolderHierarchyTableRow>]) -> (folders: [FolderNode], tracks: [Track]) {
+        if let cached = sortedContents[folder.path] { return cached }
+        let contents = (FolderHierarchySorter.sortedFolders(folder.children, sortOrder: sortOrder),
+                        FolderHierarchySorter.sortedTracks(folder.tracks, sortOrder: sortOrder))
+        sortedContents[folder.path] = contents
+        return contents
     }
 
     func patchTrack(_ track: Track) {

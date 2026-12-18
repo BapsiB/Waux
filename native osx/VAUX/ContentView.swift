@@ -22,6 +22,8 @@ struct ContentView: View {
     @State private var isLoadingFolderTracks = false
     @State private var hasAttemptedAutoLoad = false
     @State private var isImportingNewFolder = false
+    /// Counts folder imports, so a cancelled one does not clear the flag of a newer import.
+    @State private var importRun = 0
     @State private var initialLoadComplete = false
     @State private var hasRunInitialScan = false
     @State private var showFileChangesSheet = false
@@ -214,6 +216,8 @@ struct ContentView: View {
                             )
                             await playlistService.removeDeletedTrackIdsFromPlaylists(deletes)
                             reloadSelectedItemTracks()
+                        } catch is CancellationError {
+                            // Another collection was opened meanwhile: nothing failed.
                         } catch {
                             await MainActor.run {
                                 // Show error alert to user
@@ -269,6 +273,8 @@ struct ContentView: View {
             await MainActor.run {
                 restoreBackupMenuState.refresh(collectionService: collectionService)
             }
+        } catch is CancellationError {
+            // Another collection was opened meanwhile: nothing failed.
         } catch {
             await MainActor.run {
                 errorMessage = "Restore failed: \(error.localizedDescription)"
@@ -339,7 +345,7 @@ struct ContentView: View {
     }
 
     private func playlistTrackIds(for playlist: Playlist) -> [Int] {
-        if let fresh = playlistService.playlists.first(where: { $0.id == playlist.id }) {
+        if let fresh = playlistService.playlist(id: playlist.id) {
             return fresh.trackIds
         }
         return playlist.trackIds
@@ -439,12 +445,23 @@ struct ContentView: View {
             // If we just created a DB, import all audio files under the selected folder
             if dbAtRoot == nil {
                 print("[OpenFolder] Importing audio files under root: \(url.path)")
-                await MainActor.run {
+                let run = await MainActor.run {
+                    importRun += 1
                     isImportingNewFolder = true
+                    return importRun
                 }
-                try await collectionService.importAllAudioFilesUnderRoot(rootFolderPath: url.path)
+                do {
+                    try await collectionService.importAllAudioFilesUnderRoot(rootFolderPath: url.path)
+                } catch {
+                    // Cancelled (another collection opened mid-import) or failed: clear the flag
+                    // unless a newer import has set it.
+                    await MainActor.run {
+                        if importRun == run { isImportingNewFolder = false }
+                    }
+                    throw error
+                }
                 await MainActor.run {
-                    isImportingNewFolder = false
+                    if importRun == run { isImportingNewFolder = false }
                 }
                 print("[OpenFolder] Import completed")
             }
@@ -492,6 +509,9 @@ struct ContentView: View {
                 restoreBackupMenuState.refresh(collectionService: collectionService)
             }
             
+        } catch is CancellationError {
+            // The import was cancelled because another collection was opened: not an error.
+            print("[OpenFolder] Cancelled: another collection was opened")
         } catch {
             await MainActor.run {
                 errorMessage = "Failed to open folder: \(error.localizedDescription)"

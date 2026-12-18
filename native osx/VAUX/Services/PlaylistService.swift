@@ -28,8 +28,24 @@ class PlaylistService: ObservableObject {
     private let columnPlaylistFoldersDateModified = "date_modified"
     
     // MARK: - Properties
-    @Published var playlists: [Playlist] = []
+    @Published var playlists: [Playlist] = [] {
+        didSet { playlistPositionById = nil }
+    }
     @Published var folders: [PlaylistFolder] = []
+    /// Position of each playlist in `playlists`, rebuilt on the first lookup after a change.
+    private var playlistPositionById: [String: Int]?
+
+    /// The current version of a playlist, without scanning `playlists`.
+    func playlist(id: String) -> Playlist? {
+        if playlistPositionById == nil {
+            var positions: [String: Int] = [:]
+            positions.reserveCapacity(playlists.count)
+            for (position, playlist) in playlists.enumerated() { positions[playlist.id] = position }
+            playlistPositionById = positions
+        }
+        guard let position = playlistPositionById?[id], playlists.indices.contains(position) else { return nil }
+        return playlists[position]
+    }
     @Published var folderExpandedStates: [String: Bool] = [:]
     @Published var isLoading = false
     @Published var errorMessage: String?

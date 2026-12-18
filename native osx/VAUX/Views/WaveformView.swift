@@ -79,6 +79,17 @@ final class WaveformDataStore {
     /// Loads samples for track ids. Defaults to the collection database.
     var loader: (([Int]) async -> [Int: [Double]])?
 
+    /// Receives the track ids analysis should serve first (rows on screen, newest first, then
+    /// the look-ahead around the newest), at most every `priorityPublishDelay`.
+    var onAnalysisPriorityChange: (([Int]) -> Void)? {
+        didSet { schedulePriorityPublish() }
+    }
+    /// Rows whose cells were built most recently, newest last.
+    private var recentlyShownIds: [Int] = []
+    private static let recentlyShownLimit = 64
+    private static let priorityPublishDelay: TimeInterval = 0.1
+    private var isPriorityPublishScheduled = false
+
     // MARK: Cells
 
     /// The waveform status a cell should show: the collection's live value, which analysis
@@ -109,6 +120,7 @@ final class WaveformDataStore {
             scheduleFlush()
         }
         touch(slot)
+        noteShown(id)
         if loadIfNeeded, id >= 0, slot.data == nil, !slot.didLoad, !slot.isLoadPending {
             slot.isLoadPending = true
             priorityIds.append(id)
@@ -155,6 +167,50 @@ final class WaveformDataStore {
             positions[id] = position
         }
         rowPosition = positions
+        schedulePriorityPublish()
+    }
+
+    // MARK: Analysis priority
+
+    private func noteShown(_ id: Int) {
+        guard id >= 0 else { return }
+        if recentlyShownIds.last == id { return }
+        if let index = recentlyShownIds.lastIndex(of: id) {
+            recentlyShownIds.remove(at: index)
+        }
+        recentlyShownIds.append(id)
+        if recentlyShownIds.count > Self.recentlyShownLimit {
+            recentlyShownIds.removeFirst(recentlyShownIds.count - Self.recentlyShownLimit)
+        }
+        schedulePriorityPublish()
+    }
+
+    /// Coalesces scrolling into a few priority updates per second.
+    private func schedulePriorityPublish() {
+        guard onAnalysisPriorityChange != nil, !isPriorityPublishScheduled else { return }
+        isPriorityPublishScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.priorityPublishDelay) { [weak self] in
+            guard let self else { return }
+            self.isPriorityPublishScheduled = false
+            self.onAnalysisPriorityChange?(self.analysisPriority())
+        }
+    }
+
+    /// Rows on screen (newest first), then the same look-ahead as waveform loading
+    /// (`prefetchAhead` rows after the newest row in table order, then `prefetchBehind` before).
+    private func analysisPriority() -> [Int] {
+        var ids: [Int] = []
+        var seen = Set<Int>()
+        for id in recentlyShownIds.reversed() where seen.insert(id).inserted {
+            ids.append(id)
+        }
+        if let newest = recentlyShownIds.last, let position = rowPosition[newest], !rowOrder.isEmpty {
+            let ahead = rowOrder[(position + 1)..<min(rowOrder.count, position + 1 + Self.prefetchAhead)]
+            let behind = rowOrder[max(0, position - Self.prefetchBehind)..<position].reversed()
+            for id in ahead where id >= 0 && seen.insert(id).inserted { ids.append(id) }
+            for id in behind where id >= 0 && seen.insert(id).inserted { ids.append(id) }
+        }
+        return ids
     }
 
     // MARK: Results
@@ -226,6 +282,7 @@ final class WaveformDataStore {
         fileStatusCache.removeAll()
         rowOrder = []
         rowPosition = [:]
+        recentlyShownIds.removeAll()
         if !stale.isEmpty {
             DispatchQueue.main.async {
                 for slot in stale {
@@ -359,7 +416,11 @@ class WaveformServiceHolder: ObservableObject {
         collectionService.waveformStatus = status
         service = WaveformProcessingService(collectionService: collectionService, status: status)
         collectionService.syncMissingWaveformCount()
-        service?.enqueueAllMissing()
+        let service = self.service
+        waveformStore.onAnalysisPriorityChange = { [weak service] ids in
+            service?.setPriority(ids)
+        }
+        // The service queues every missing waveform itself when it subscribes to the tracks.
         waveformCancellable = collectionService.waveformDidUpdate
             .receive(on: DispatchQueue.main)
             .sink { [weak self] update in
